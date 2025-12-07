@@ -1,0 +1,4961 @@
+---
+title: "KHIS Malnutrition Analysis"
+author: "Vincent Kongo"
+date: "2025-07-21"
+output: html_document
+---
+
+
+## Loading the necessary libraries
+
+```{r setup, include=FALSE, warning=FALSE}
+setwd("~/Desktop/Malnutition with Climate Project")
+library(pacman)
+p_load(readr, readxl, dplyr, tidyr, janitor, lubridate,
+       tidyverse, ggplot2, plotly, stringr, RColorBrewer,
+       htmlwidgets, knitr, kableExtra, sf, terra, patchwork, ncdf4, 
+       exactextractr, RNetCDF, gtsummary, skimr, gt, nanior, ggcorrplot,
+       corrplot, bulkreadr, dismo, forcats
+       )
+
+```
+
+
+## Loading the dataset
+
+```{r, warning=FALSE, message=FALSE, attr.warning=FALSE, attr.message=FALSE, show_col_types = FALSE}
+khis_mal <- read_csv("Malnutrition data request 1-8-25.csv") |>
+  clean_names()
+
+# show_col_types = FALSE
+
+
+## Cleaning the dataset
+khis_clean <- khis_mal |>
+  mutate(new_period = parse_date_time(khis_mal$periodname, "y-b")) |>
+  mutate(year = year(new_period)) |>
+  rename("country" = "orgunitlevel1",
+         "county" = "orgunitlevel2",
+         "sub_county" = "orgunitlevel3",
+         "sub_county_code" = "organisationunitcode") |>
+  dplyr::select(-c("organisationunitname", "periodid"))|>
+  mutate(sub_county = recode(sub_county,
+                            "Dadaab Refugee Camp Sub County" = "Daadab Sub County"))
+
+
+```
+
+## Getting to understand the dataset
+
+
+```{r, echo=FALSE}
+dim(khis_clean)
+glimpse(khis_clean)
+str(khis_clean)
+sapply(khis_clean, class)
+```
+
+```{r, warning=FALSE}
+
+library(tidyverse)
+library(gt)
+
+# Create summary statistics with three malnutrition indicators
+summary_table <- khis_clean %>%
+  summarise(
+    # Dataset Overview
+    `Total Observations` = as.character(format(n(), big.mark = ",")),
+    `Total Counties` = as.character(n_distinct(county)),
+    `Total Sub-Counties` = as.character(n_distinct(sub_county)),
+    `Time Period` = paste(min(year), "-", max(year)),
+    
+    # Severe Acute Malnutrition (SAM) - Under 5
+    `SAM - Mean` = as.character(round(mean(moh_711_muac_6_59_months_severe_red, na.rm = TRUE), 1)),
+    `SAM - SD` = as.character(round(sd(moh_711_muac_6_59_months_severe_red, na.rm = TRUE), 1)),
+    `SAM - Min` = as.character(min(moh_711_muac_6_59_months_severe_red, na.rm = TRUE)),
+    `SAM - Max` = as.character(max(moh_711_muac_6_59_months_severe_red, na.rm = TRUE)),
+    
+    # Moderate Acute Malnutrition (MAM) - Under 5
+    `MAM - Mean` = as.character(round(mean(moh_711_muac_6_59_months_moderate_yellow, na.rm = TRUE), 1)),
+    `MAM - SD` = as.character(round(sd(moh_711_muac_6_59_months_moderate_yellow, na.rm = TRUE), 1)),
+    `MAM - Min` = as.character(min(moh_711_muac_6_59_months_moderate_yellow, na.rm = TRUE)),
+    `MAM - Max` = as.character(max(moh_711_muac_6_59_months_moderate_yellow, na.rm = TRUE)),
+    
+    # General Malnutrition - Over 5 
+    `Over 5 Malnutrition - Mean` = as.character(round(mean(malnutrition_5_yrs, na.rm = TRUE), 1)),
+    `Over 5 Malnutrition - SD` = as.character(round(sd(malnutrition_5_yrs, na.rm = TRUE), 1)),
+    `Over 5 Malnutrition - Min` = as.character(min(malnutrition_5_yrs, na.rm = TRUE)),
+    `Over 5 Malnutrition - Max` = as.character(max(malnutrition_5_yrs, na.rm = TRUE))
+  ) %>%
+  pivot_longer(everything(), names_to = "Statistic", values_to = "Value")
+
+# Create beautiful table with groupings
+summary_gt <- summary_table %>%
+  gt() %>%
+  tab_header(
+    title = md("**KHIS Malnutrition Dataset Summary**"),
+    subtitle = md("*Kenya Health Information System (2016-2024)*")
+  ) %>%
+  # Add row groups
+  tab_row_group(
+    label = md("**General Malnutrition (Under 5)**"),
+    rows = 13:16
+  ) %>%
+  tab_row_group(
+    label = md("**Moderate Acute Malnutrition (MAM)**"),
+    rows = 9:12
+  ) %>%
+  tab_row_group(
+    label = md("**Severe Acute Malnutrition (SAM)**"),
+    rows = 5:8
+  ) %>%
+  tab_row_group(
+    label = md("**Dataset Overview**"),
+    rows = 1:4
+  ) %>%
+  # Style the header
+  tab_style(
+    style = list(
+      cell_fill(color = "#2E86AB"),
+      cell_text(color = "white", weight = "bold")
+    ),
+    locations = cells_title()
+  ) %>%
+  # Style row groups
+  tab_style(
+    style = list(
+      cell_fill(color = "#E8F4F8"),
+      cell_text(weight = "bold")
+    ),
+    locations = cells_row_groups()
+  ) %>%
+  # Alternate row colors
+  tab_style(
+    style = cell_fill(color = "#F8F9FA"),
+    locations = cells_body(rows = c(2, 4, 6, 8, 10, 12, 14, 16))
+  ) %>%
+  # Column widths
+  cols_width(
+    Statistic ~ px(250),
+    Value ~ px(150)
+  ) %>%
+  # Table options
+  tab_options(
+    table.font.size = 14,
+    heading.title.font.size = 18,
+    heading.subtitle.font.size = 14,
+    row_group.font.size = 15,
+    row_group.font.weight = "bold"
+  )
+
+summary_gt
+
+
+
+```
+
+
+## Aggregate Monthly Data to Yearly Averages
+
+```{r, echo=FALSE}
+khis_yearly <- khis_clean |>
+  group_by(county, year) |>
+  summarise(
+    moderate_malnutrition_6_59_months = mean(moh_711_muac_6_59_months_moderate_yellow, 
+                                             na.rm = TRUE),
+    # healthy_nutrition_6_59_months = mean(moh_711_muac_6_59_months_normal_green, 
+                                           # na.rm = TRUE),
+    severe_malnutrition_6_59_months = mean(moh_711_muac_6_59_months_severe_red,
+                                           na.rm = TRUE),
+    malnutrition_over_5 = mean(malnutrition_5_yrs, na.rm = TRUE)
+  ) |>
+  ungroup()
+
+```
+
+
+## Time Series Plot per County 
+
+```{r, echo=FALSE}
+## Let's first reshape the data to long format
+khis_long <- khis_yearly |>
+  pivot_longer(
+    cols = c(
+      moderate_malnutrition_6_59_months,
+      # healthy_nutrition_6_59_months,
+      severe_malnutrition_6_59_months,
+      malnutrition_over_5
+    ),
+    names_to = "indicator",
+    values_to = "value"
+  ) 
+
+khis_long <- khis_long |>
+  mutate(county = str_replace_all(county, regex("(?i)\\s*county\\s*$"), "")) |>
+  mutate(county = str_trim(county))
+
+```
+
+
+## Let's now do the plot (time series)
+
+```{r, echo=FALSE}
+
+# Readable indicator labels
+indicator_labels <- c(
+  "severe_malnutrition_6_59_months" = "Severe Malnutrition (6-59 Months)",
+  "moderate_malnutrition_6_59_months" = "Moderate Malnutrition (6-59 Months)",
+  "malnutrition_over_5" = "Malnutrition (Over 5 years)"
+)
+
+# Custom colors
+custom_colors <- c(
+  "Severe Malnutrition (6-59 Months)" = "red", # "#d73027"
+  "Moderate Malnutrition (6-59 Months)" = "orange", # "#fc8d59"
+  "Malnutrition (Over 5 years)" = "black" # "#000000"
+)
+
+
+
+# Add readable label column
+khis_long <- khis_long %>%
+  mutate(indicator_readable = indicator_labels[indicator])
+
+
+```
+
+
+
+
+```{r, echo=FALSE, warning=FALSE}
+
+## Let's now build an interactive line plot (Filter by Year)
+# Filter for one year first(e.g., 2020) then we can generalize this later
+library(plotly)
+library(htmlwidgets)
+selected_year <- 2020
+khis_filtered <- khis_long %>%
+  filter(year == selected_year)
+
+# Plot 
+p <- ggplot(
+  khis_filtered,
+  aes(
+    x = county,
+    y = value,
+    group = indicator_readable,
+    color = indicator_readable,  
+    text = paste0(
+      "County: ", county, "<br>",
+      "Indicator: ", indicator_readable, "<br>",
+      "Value: ", round(value, 0)
+    )
+  )
+) +
+  geom_line(position = position_dodge(width = 0.6), size = 0.8) +
+  geom_point(size = 1.5, position = position_dodge(width = 0.6)) +
+  scale_color_manual(values = custom_colors) +
+  labs(
+    title = paste("Malnutrition Indicators by County -", selected_year),
+    x = "County",
+    y = "Number of Cases",
+    color = "Indicator"
+  ) +
+  theme_classic() +
+  theme(
+    axis.text.x = element_text(
+      angle = 60,
+      hjust = 1,
+      size = 8
+    ),
+    plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+
+# Make interactive
+p_interactive <- ggplotly(p, tooltip = "text")
+p_interactive
+
+# Simple subfolder save
+htmlwidgets::saveWidget(p_interactive, "Outputs/Malnutrition_indicators_by_county.html")
+
+```
+
+
+```{r, echo=FALSE}
+
+# custom_colors <- c(
+#       "Severe Malnutrition (6-59 Months)" = "red",
+#       "Moderate Malnutrition (6-59 Months)" = "orange",
+#       "Malnutrition (Over 5 Years)" = "black"
+#     )
+
+# install.packages(c("gganimate", "gifski", "png"))
+
+# Plotly animated plot
+p<-plot_ly(
+  data = khis_long,
+  x = ~county,
+  y = ~value,
+  color = ~indicator_readable,
+  colors = custom_colors,
+  frame = ~year,
+  text = ~paste0(
+    "Year: ", year, "<br>",
+    "County: ", county, "<br>",
+    "Indicator: ", indicator_readable, "<br>",
+    "Value: ", round(value, 0)
+  ),
+  hoverinfo = "text",
+  type = 'scatter',
+  mode = 'lines+markers'
+) |>
+  layout(
+    title = list(
+      text = "Malnutrition Indicators by County (2016–2025)",
+      x = 0.5,
+      font = list(size = 18, face = "bold")
+    ),
+    xaxis = list(title = "County", tickangle = 60, showgrid = FALSE),
+    yaxis = list(title = "Number of Cases", showgrid = FALSE),
+    legend = list(title = list(text = "Indicator")),
+    hoverlabel = list(font = list(size = 12)),
+    paper_bgcolor = "#F9F9F9", 
+    plot_bgcolor = "white",       
+    margin = list(l = 60, r = 60, t = 80, b = 60)
+  ) |>
+  animation_opts(
+    frame = 2000,
+    transition = 200,
+    redraw = TRUE
+  ) |>
+  animation_slider(currentvalue = list(prefix = "Year: ")) |>
+  animation_button(label = "Play")
+
+p
+
+# Simple subfolder save
+htmlwidgets::saveWidget(p, "Outputs/Malnutrition_indicators_by_county(2016-2025).html")
+
+```
+
+
+
+## We plot the counties on the axis and let the user select the year they want to visualize, with that we can know which counties are the most affected across the years
+
+```{r, echo=FALSE}
+
+# Get unique years
+years <- sort(unique(khis_long$year))
+
+# Create all traces (one per indicator per year)
+all_traces <- list()
+for (i in seq_along(years)) {
+  year_data <- khis_long %>% filter(year == years[i])
+  
+  indicators <- unique(year_data$indicator_readable)
+  for (ind in indicators) {
+    trace_data <- year_data %>% filter(indicator_readable == ind)
+    
+    trace <- list(
+      x = trace_data$county,
+      y = trace_data$value,
+      type = "scatter",
+      mode = "lines+markers",
+      name = ind,
+      legendgroup = ind,
+      line = list(color = custom_colors[ind], width = 2),    # Set custom line color
+      marker = list(color = custom_colors[ind], size = 5),   # Set custom marker color
+      text = paste0(
+        "Year: ", years[i], "<br>",
+        "County: ", trace_data$county, "<br>",
+        "Indicator: ", ind, "<br>",
+        "Value: ", round(trace_data$value, 0)
+      ),
+      hoverinfo = "text",
+      visible = ifelse(i == 1, TRUE, FALSE)
+    )
+    
+    all_traces <- append(all_traces, list(trace))
+  }
+}
+
+# Build dropdown buttons to toggle visibility by year
+n_indicators <- length(unique(khis_long$indicator_readable))
+dropdown_buttons <- list(
+  list(
+    active = 0,
+    buttons = lapply(seq_along(years), function(i) {
+      visibilities <- rep(FALSE, length(all_traces))
+      start <- (i - 1) * n_indicators + 1
+      end <- i * n_indicators
+      visibilities[start:end] <- TRUE
+      
+      list(
+        method = "update",
+        args = list(
+          list(visible = visibilities),
+          list(title = paste("Malnutrition Indicators by County -", years[i]))
+        ),
+        label = as.character(years[i])
+      )
+    })
+  )
+)
+
+# Create the final plot
+final_plot <- plot_ly()
+for (tr in all_traces) {
+  final_plot <- do.call(add_trace, c(list(final_plot), tr))
+}
+
+final_plot <- final_plot %>%
+  layout(
+    title = list(
+      text = paste("Malnutrition Indicators by County -", years[1]),
+      x = 0.5,
+      font = list(size = 18, face = "bold")
+    ),
+    xaxis = list(title = "County", tickangle = 60, showgrid = FALSE),
+    yaxis = list(title = "Number of Cases", showgrid = FALSE),
+    legend = list(title = list(text = "Indicator")),
+    hoverlabel = list(font = list(size = 12)),
+    paper_bgcolor = "#F9F9F9",
+    plot_bgcolor = "white",
+    margin = list(l = 60, r = 60, t = 80, b = 60),
+    updatemenus = dropdown_buttons
+  )
+
+final_plot
+
+
+```
+
+
+## Here we plot the years on the x-axis, and let the user choose the county and visualize it's time seriesof the malnutrition indicators
+
+```{r, echo=FALSE}
+
+# Get unique counties and years
+counties <- sort(unique(khis_long$county))
+years <- sort(unique(khis_long$year))
+indicators <- sort(unique(khis_long$indicator_readable))
+
+# Create all traces (1 per indicator per county)
+all_traces <- list()
+for (i in seq_along(counties)) {
+  county_data <- khis_long %>% filter(county == counties[i])
+  
+  for (ind in indicators) {
+    trace_data <- county_data %>% filter(indicator_readable == ind)
+    
+    trace <- list(
+      x = trace_data$year,
+      y = trace_data$value,
+      type = "scatter",
+      mode = "lines+markers",
+      name = ind,
+      legendgroup = ind,
+      line = list(color = custom_colors[ind], width = 2),
+      marker = list(color = custom_colors[ind], size = 5),
+      text = paste0(
+        "Year: ", trace_data$year, "<br>",
+        "County: ", counties[i], "<br>",
+        "Indicator: ", ind, "<br>",
+        "Value: ", round(trace_data$value, 0)
+      ),
+      hoverinfo = "text",
+      visible = ifelse(i == 1, TRUE, FALSE)  # Only show the first county initially
+    )
+    
+    all_traces <- append(all_traces, list(trace))
+  }
+}
+
+# Create dropdown buttons for each county
+n_indicators <- length(indicators)
+dropdown_buttons <- list(
+  list(
+    active = 0,
+    buttons = lapply(seq_along(counties), function(i) {
+      visibilities <- rep(FALSE, length(all_traces))
+      start <- (i - 1) * n_indicators + 1
+      end <- i * n_indicators
+      visibilities[start:end] <- TRUE
+      
+      list(
+        method = "update",
+        args = list(
+          list(visible = visibilities),
+          list(title = paste("Malnutrition Indicators in", counties[i]))
+        ),
+        label = counties[i]
+      )
+    })
+  )
+)
+
+# Build the plot
+final_plot <- plot_ly()
+for (tr in all_traces) {
+  final_plot <- do.call(add_trace, c(list(final_plot), tr))
+}
+
+final_plot <- final_plot %>%
+  layout(
+    title = list(
+      text = paste("Malnutrition Indicators in", counties[1]),
+      x = 0.5,
+      font = list(size = 18, face = "bold")
+    ),
+    xaxis = list(title = "Year", type = "category", showgrid = FALSE),
+    yaxis = list(title = "Number of Cases", showgrid = FALSE),
+    legend = list(title = list(text = "Indicator")),
+    hoverlabel = list(font = list(size = 12)),
+    paper_bgcolor = "#F9F9F9",
+    plot_bgcolor = "white",
+    margin = list(l = 60, r = 60, t = 80, b = 60),
+    updatemenus = dropdown_buttons
+  )
+
+final_plot
+
+
+```
+
+
+
+```{r, warning = FALSE}
+library(tidyverse)
+library(patchwork)
+library(scales)
+
+# Your defined indicator labels and colors
+indicator_labels <- c(
+  "severe_malnutrition_6_59_months" = "Severe Malnutrition (6-59 Months)",
+  "moderate_malnutrition_6_59_months" = "Moderate Malnutrition (6-59 Months)",
+  "malnutrition_over_5" = "Malnutrition (Over 5 years)"
+)
+
+custom_colors <- c(
+  "Severe Malnutrition (6-59 Months)" = "red",
+  "Moderate Malnutrition (6-59 Months)" = "orange",
+  "Malnutrition (Over 5 years)" = "black"
+)
+
+# Define county groups
+arid_asal <- c("Mandera", "Wajir", "Isiolo", "Tana River", "Garissa",
+               "Turkana", "Marsabit", "Samburu", "Baringo")
+
+semi_arid_asal <- c("Tharaka Nithi", "Embu", "Kajiado", "Kilifi", "Kitui", "Kwale",
+                    "Laikipia", "Lamu", "Makueni", "Meru", "Narok", "Nyeri",
+                    "Taita Taveta", "West Pokot")
+
+urban <- c("Nairobi", "Mombasa", "Kisumu")
+
+# Add region classification to ALL data (including "Other")
+khis_categorized <- khis_long %>%
+  mutate(
+    # Clean county names (remove "County" suffix if present)
+    county_clean = str_remove(county, " County"),
+    # Classify regions - INCLUDING Other
+    region_type = case_when(
+      county_clean %in% arid_asal ~ "Arid ASAL",
+      county_clean %in% semi_arid_asal ~ "Semi-Arid",
+      county_clean %in% urban ~ "Urban",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  group_by(county_clean, year, indicator_readable, region_type) %>%
+  summarise(value = sum(value, na.rm = TRUE), .groups = "drop")
+
+# Identify top 10 and bottom 5 counties based on total malnutrition burden
+county_rankings <- khis_categorized %>%
+  group_by(county_clean, region_type) %>%
+  summarise(total_burden = sum(value, na.rm = TRUE), .groups = "drop") %>%
+  arrange(desc(total_burden)) %>%
+  mutate(
+    rank = row_number(),
+    category = case_when(
+      rank <= 10 ~ "Top 10 (Highest Burden)",
+      rank >= (n() - 4) ~ "Bottom 5 (Lowest Burden)",
+      TRUE ~ "Middle"
+    )
+  )
+
+# Get the selected counties (top 10 + bottom 5)
+selected_counties <- county_rankings %>%
+  filter(category != "Middle") %>%
+  pull(county_clean)
+
+# Filter data for selected counties
+data_selected <- khis_categorized %>%
+  filter(county_clean %in% selected_counties) %>%
+  left_join(county_rankings %>% 
+              dplyr::select(county_clean, category, rank, total_burden), 
+            by = "county_clean")
+
+# Define year breaks for x-axis (every 2 years)
+year_breaks <- seq(2016, 2025, by = 1)
+
+# PLOT 1: Trend lines for Top 10 counties
+p1 <- data_selected %>%
+  filter(category == "Top 10 (Highest Burden)") %>%
+  mutate(
+    county_label = paste0(county_clean, "\n(", region_type, ")"),
+    county_label = fct_reorder(county_label, -total_burden)
+  ) %>%
+  ggplot(aes(x = year, y = value, color = indicator_readable)) +
+  geom_line(size = 1, alpha = 0.8) +
+  geom_point(size = 1.5, alpha = 0.8) +
+  facet_wrap(~ county_label, scales = "fixed", ncol = 5, nrow = 2) +
+  scale_color_manual(values = custom_colors, name = "Indicator") +
+  scale_x_continuous(breaks = year_breaks) +  # ADD THIS LINE
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "A. Top 10 Counties - Highest Malnutrition Burden",
+    x = NULL,
+    y = "Number of Cases"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    strip.text = element_text(face = "bold", size = 8),
+    strip.background = element_rect(fill = "#F3F4F6", color = NA),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold", size = 9),
+    legend.text = element_text(size = 8),
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold", size = 11),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 7)
+  ) +
+  guides(color = guide_legend(nrow = 1))
+
+# PLOT 2: Trend lines for Bottom 5 counties
+p2 <- data_selected %>%
+  filter(category == "Bottom 5 (Lowest Burden)") %>%
+  mutate(
+    county_label = paste0(county_clean, "\n(", region_type, ")"),
+    county_label = fct_reorder(county_label, -total_burden)
+  ) %>%
+  ggplot(aes(x = year, y = value, color = indicator_readable)) +
+  geom_line(size = 1, alpha = 0.8) +
+  geom_point(size = 1.5, alpha = 0.8) +
+  facet_wrap(~ county_label, scales = "fixed", ncol = 5, nrow = 1) +
+  scale_color_manual(values = custom_colors, name = "Indicator") +
+  scale_x_continuous(breaks = year_breaks) +  
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "B. Bottom 5 Counties - Lowest Malnutrition Burden",
+    x = "Year",
+    y = "Number of Cases"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    strip.text = element_text(face = "bold", size = 8),
+    strip.background = element_rect(fill = "#E8F9E8", color = NA),
+    legend.position = "none",  # Use legend from p1
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold", size = 11),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 7)
+  )
+
+# PLOT 3: Regional comparison showing average trends by region type
+p3 <- khis_categorized %>%
+  group_by(region_type, year, indicator_readable) %>%
+  summarise(
+    mean_value = mean(value, na.rm = TRUE),
+    se_value = sd(value, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  ggplot(aes(x = year, y = mean_value, color = indicator_readable)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 2) +
+  geom_ribbon(aes(ymin = mean_value - se_value, 
+                  ymax = mean_value + se_value, 
+                  fill = indicator_readable), 
+              alpha = 0.2, color = NA) +
+  facet_wrap(~ region_type, scales = "fixed", ncol = 2) +
+  scale_color_manual(values = custom_colors, name = "Indicator") +
+  scale_fill_manual(values = custom_colors, guide = "none") +
+  scale_x_continuous(breaks = year_breaks) +  
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "C. Regional Averages by County Type",
+    x = "Year",
+    y = "Mean Cases per County (± SE)"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    strip.text = element_text(face = "bold", size = 10),
+    strip.background = element_rect(fill = "#FFF4E6", color = NA),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold", size = 9),
+    legend.text = element_text(size = 8),
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold", size = 11)
+  ) +
+  guides(color = guide_legend(nrow = 1))
+
+# PLOT 4: Summary bar chart showing total burden by county type
+p4 <- khis_categorized %>%
+  group_by(region_type, indicator_readable) %>%
+  summarise(total_cases = sum(value, na.rm = TRUE), .groups = "drop") %>%
+  mutate(region_type = fct_reorder(region_type, total_cases, sum)) %>%
+  ggplot(aes(x = region_type, y = total_cases, fill = indicator_readable)) +
+  geom_col(position = "dodge", alpha = 0.9) +
+  scale_fill_manual(values = custom_colors, name = "Indicator") +
+  scale_y_continuous(labels = comma) +
+  coord_flip() +
+  labs(
+    title = "D. Total Burden by Region Type",
+    x = NULL,
+    y = "Total Cases (2016-2024)"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold", size = 11),
+    panel.grid.minor = element_blank(),
+    axis.text.y = element_text(face = "bold")
+  )
+
+# Combine all plots
+final_publication_plot <- 
+  (p1 / p2 / (p3 | p4)) +
+  plot_layout(heights = c(2, 1, 1.5)) +
+  plot_annotation(
+    title = "Malnutrition Trends in Kenya: County and Regional Analysis (2016-2024)",
+    subtitle = "Comparing highest and lowest burden counties across different region types",
+    caption = "Data source: Kenya Health Information System (KHIS) | Counties labeled with their region type: Arid ASAL, Semi-Arid, Urban, or Other",
+    theme = theme(
+      plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+      plot.subtitle = element_text(size = 11, color = "grey40", hjust = 0.5),
+      plot.caption = element_text(size = 8, color = "grey60", hjust = 0)
+    )
+  )
+
+final_publication_plot
+
+# Save for publication
+ggsave(
+  filename = "Outputs/malnutrition_regional_analysis_complete.png",
+  plot = final_publication_plot,
+  width = 14,
+  height = 12,
+  dpi = 300,
+  bg = "white"
+)
+
+# # Also save as PDF for journal submission
+# ggsave(
+#   filename = "Outputs/malnutrition_regional_analysis.pdf",
+#   plot = final_publication_plot,
+#   width = 12,
+#   height = 10,
+#   device = cairo_pdf
+# )
+```
+
+```{r, warning=FALSE}
+library(tidyverse)
+library(patchwork)
+library(scales)
+library(lubridate)
+
+# Your defined indicator labels and colors
+indicator_labels <- c(
+  "severe_malnutrition_6_59_months" = "Severe Malnutrition (6-59 Months)",
+  "moderate_malnutrition_6_59_months" = "Moderate Malnutrition (6-59 Months)",
+  "malnutrition_over_5" = "Malnutrition (Over 5 years)"
+)
+
+custom_colors <- c(
+  "Severe Malnutrition (6-59 Months)" = "red",
+  "Moderate Malnutrition (6-59 Months)" = "orange",
+  "Malnutrition (Over 5 years)" = "black"
+)
+
+# Define county groups
+arid_asal <- c("Mandera", "Wajir", "Isiolo", "Tana River", "Garissa",
+               "Turkana", "Marsabit", "Samburu", "Baringo")
+
+semi_arid_asal <- c("Tharaka Nithi", "Embu", "Kajiado", "Kilifi", "Kitui", "Kwale",
+                    "Laikipia", "Lamu", "Makueni", "Meru", "Narok", "Nyeri",
+                    "Taita Taveta", "West Pokot")
+
+urban <- c("Nairobi", "Mombasa", "Kisumu")
+
+
+khis_long_with_dates <- khis_clean %>%
+  # Select relevant columns
+  dplyr::select(county, sub_county, year, new_period, 
+         moh_711_muac_6_59_months_severe_red,
+         moh_711_muac_6_59_months_moderate_yellow,
+         malnutrition_5_yrs) %>%
+  # Rename to match your indicator labels
+  rename(
+    "Severe Malnutrition (6-59 Months)" = moh_711_muac_6_59_months_severe_red,
+    "Moderate Malnutrition (6-59 Months)" = moh_711_muac_6_59_months_moderate_yellow,
+    "Malnutrition (Over 5 years)" = malnutrition_5_yrs
+  ) %>%
+  # Pivot to long format
+  pivot_longer(
+    cols = c("Severe Malnutrition (6-59 Months)", 
+             "Moderate Malnutrition (6-59 Months)", 
+             "Malnutrition (Over 5 years)"),
+    names_to = "indicator_readable",
+    values_to = "value"
+  ) %>%
+  # Add classifications
+  mutate(
+    county_clean = str_remove(county, " County"),
+    month_year = floor_date(new_period, "month"),
+    region_type = case_when(
+      county_clean %in% arid_asal ~ "Arid ASAL",
+      county_clean %in% semi_arid_asal ~ "Semi-Arid",
+      county_clean %in% urban ~ "Urban",
+      TRUE ~ "Other"
+    )
+  )
+
+# Now aggregate monthly
+khis_monthly <- khis_long_with_dates %>%
+  group_by(county_clean, month_year, year, indicator_readable, region_type) %>%
+  summarise(value = sum(value, na.rm = TRUE), .groups = "drop")
+
+# Continue with the rest of the analysis...
+# Identify top 10 and bottom 5 counties based on total malnutrition burden
+county_rankings <- khis_monthly %>%
+  group_by(county_clean, region_type) %>%
+  summarise(total_burden = sum(value, na.rm = TRUE), .groups = "drop") %>%
+  arrange(desc(total_burden)) %>%
+  mutate(
+    rank = row_number(),
+    category = case_when(
+      rank <= 10 ~ "Top 10 (Highest Burden)",
+      rank >= (n() - 4) ~ "Bottom 5 (Lowest Burden)",
+      TRUE ~ "Middle"
+    )
+  )
+
+# Get the selected counties
+selected_counties <- county_rankings %>%
+  filter(category != "Middle") %>%
+  pull(county_clean)
+
+# Filter data for selected counties
+data_selected_monthly <- khis_monthly %>%
+  filter(county_clean %in% selected_counties) %>%
+  left_join(county_rankings %>% 
+              dplyr::select(county_clean, category, rank, total_burden), 
+            by = "county_clean")
+
+# PLOT 1: Monthly trends for Top 5 counties
+p1_monthly <- data_selected_monthly %>%
+  filter(rank <= 6) %>%
+  mutate(
+    county_label = paste0(county_clean, " (", region_type, ")"),
+    county_label = fct_reorder(county_label, -total_burden)
+  ) %>%
+  ggplot(aes(x = month_year, y = value, color = indicator_readable)) +
+  geom_line(size = 0.7, alpha = 0.8) +
+  geom_smooth(method = "loess", span = 0.3, se = FALSE, size = 1.2, alpha = 0.5) +
+  facet_wrap(~ county_label, scales = "free_y", ncol = 2, nrow = 3) +
+  scale_color_manual(values = custom_colors, name = "Indicator") +
+  scale_x_date(
+    date_breaks = "1 year",
+    date_labels = "%Y",
+    expand = c(0.01, 0.01)
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "A. Monthly Trends - Top 6 Counties with Highest Malnutrition Burden",
+    subtitle = "Thin lines show monthly data; thick lines show smoothed trends",
+    x = NULL,
+    y = "Number of Cases"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    strip.text = element_text(face = "bold", size = 9),
+    strip.background = element_rect(fill = "#FFE6E6", color = NA),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold", size = 9),
+    legend.text = element_text(size = 8),
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold", size = 11),
+    plot.subtitle = element_text(size = 9, color = "grey50"),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8)
+  ) +
+  guides(color = guide_legend(nrow = 1))
+
+# PLOT 2: Seasonal patterns
+p2_seasonal <- khis_monthly %>%
+  filter(county_clean %in% selected_counties) %>%
+  mutate(
+    month = month(month_year, label = TRUE, abbr = TRUE),
+    is_top = county_clean %in% (county_rankings %>% filter(rank <= 10) %>% pull(county_clean))
+  ) %>%
+  group_by(month, indicator_readable, is_top) %>%
+  summarise(
+    mean_value = mean(value, na.rm = TRUE),
+    se = sd(value, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  mutate(burden_group = ifelse(is_top, "Top 10 Counties", "Bottom 5 Counties")) %>%
+  ggplot(aes(x = month, y = mean_value, color = indicator_readable, group = indicator_readable)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 2) +
+  geom_errorbar(aes(ymin = mean_value - se, ymax = mean_value + se), 
+                width = 0.2, alpha = 0.5) +
+  facet_wrap(~ burden_group, scales = "free_y", ncol = 2) +
+  scale_color_manual(values = custom_colors, name = "Indicator") +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "B. Seasonal Patterns in Malnutrition",
+    subtitle = "Average monthly values across all years (2016-2025)",
+    x = "Month",
+    y = "Mean Cases (± SE)"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    strip.text = element_text(face = "bold", size = 10),
+    strip.background = element_rect(fill = "#F0F9FF", color = NA),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold", size = 11),
+    plot.subtitle = element_text(size = 9, color = "grey50")
+  ) +
+  guides(color = guide_legend(nrow = 1))
+
+# PLOT 3: Year-over-year comparison for regions
+p3_yoy <- khis_monthly %>%
+  group_by(region_type, month_year, indicator_readable) %>%
+  summarise(
+    total_value = sum(value, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(year = year(month_year)) %>%
+  ggplot(aes(x = month_year, y = total_value, color = indicator_readable)) +
+  geom_line(size = 0.8, alpha = 0.7) +
+  geom_smooth(method = "loess", span = 0.2, se = FALSE, size = 1.2) +
+  facet_wrap(~ region_type, scales = "free_y", ncol = 2) +
+  scale_color_manual(values = custom_colors, name = "Indicator") +
+  scale_x_date(
+    date_breaks = "1 year",
+    date_labels = "%Y",
+    expand = c(0.01, 0.01)
+  ) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "C. Monthly Regional Trends by County Type",
+    x = "Time",
+    y = "Total Cases (All Counties in Region)"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    strip.text = element_text(face = "bold", size = 10),
+    strip.background = element_rect(fill = "#FFF4E6", color = NA),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold", size = 11),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 8)
+  ) +
+  guides(color = guide_legend(nrow = 1))
+
+# # PLOT 4: Heatmap showing monthly patterns
+# p4_heatmap <- khis_monthly %>%
+#   filter(county_clean %in% (county_rankings %>% filter(rank <= 10) %>% pull(county_clean))) %>%
+#   mutate(
+#     month = month(month_year),
+#     year = year(month_year)
+#   ) %>%
+#   group_by(county_clean, month, year) %>%
+#   summarise(total_value = sum(value, na.rm = TRUE), .groups = "drop") %>%
+#   group_by(county_clean, month) %>%
+#   summarise(mean_monthly = mean(total_value, na.rm = TRUE), .groups = "drop") %>%
+#   mutate(county_clean = fct_reorder(county_clean, mean_monthly, sum)) %>%
+#   ggplot(aes(x = factor(month), y = county_clean, fill = mean_monthly)) +
+#   geom_tile() +
+#   scale_fill_gradient2(
+#     low = "white",
+#     mid = "#FBBF24",
+#     high = "darkred",
+#     midpoint = median(khis_monthly$value, na.rm = TRUE) * 3,
+#     labels = comma,
+#     name = "Mean\nCases"
+#   ) +
+#   scale_x_discrete(labels = month.abb) +
+#   labs(
+#     title = "D. Seasonal Heatmap - Top 10 Counties",
+#     subtitle = "Average monthly malnutrition cases",
+#     x = "Month",
+#     y = NULL
+#   ) +
+#   theme_minimal(base_size = 10) +
+#   theme(
+#     plot.title = element_text(face = "bold", size = 11),
+#     plot.subtitle = element_text(size = 9, color = "grey50"),
+#     axis.text.y = element_text(size = 8),
+#     panel.grid = element_blank(),
+#     legend.position = "right"
+#   )
+
+# Combine all plots
+# final_monthly_plot <- 
+#   (p1_monthly / p2_seasonal) |
+#   (p3_yoy/ ) +
+#   plot_layout(widths = c(2, 1.5)) +
+#   plot_annotation(
+#     title = "Monthly Malnutrition Patterns in Kenya (2016-2025)",
+#     subtitle = "Temporal and seasonal dynamics across counties and regions",
+#     caption = "Data source: Kenya Health Information System (KHIS) | Monthly aggregation",
+#     theme = theme(
+#       plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+#       plot.subtitle = element_text(size = 11, color = "grey40", hjust = 0.5),
+#       plot.caption = element_text(size = 8, color = "grey60", hjust = 0)
+#     )
+#   )
+# 
+# final_monthly_plot
+
+# Save for publication
+# ggsave(
+#   filename = "Outputs/malnutrition_monthly_analysis.png",
+#   plot = final_monthly_plot,
+#   width = 16,
+#   height = 12,
+#   dpi = 300,
+#   bg = "white"
+# )
+
+# # Additional: Create a focused seasonal analysis
+# seasonal_focus <- khis_monthly %>%
+#   mutate(
+#     month = month(month_year),
+#     quarter = quarter(month_year),
+#     season = case_when(
+#       month %in% c(3, 4, 5) ~ "MAM (Mar-May)",
+#       month %in% c(10, 11) ~ "OND (Oct-Dec)",
+#       month %in% c(6, 7, 8, 9) ~ "JJAS (Jun-Sep)",
+#       TRUE ~ "JF (Jan-Feb)"
+#     )
+#   ) %>%
+#   group_by(region_type, season, indicator_readable) %>%
+#   summarise(
+#     mean_cases = mean(value, na.rm = TRUE),
+#     median_cases = median(value, na.rm = TRUE),
+#     .groups = "drop"
+#   ) %>%
+#   ggplot(aes(x = season, y = mean_cases, fill = indicator_readable)) +
+#   geom_col(position = "dodge", alpha = 0.9) +
+#   facet_wrap(~ region_type, scales = "free_y") +
+#   scale_fill_manual(values = custom_colors) +
+#   scale_y_continuous(labels = comma) +
+#   labs(
+#     title = "Seasonal Malnutrition Patterns by Region Type",
+#     subtitle = "Kenya's rainfall seasons: MAM (Long rains), OND (Short rains)",
+#     x = "Season",
+#     y = "Mean Cases"
+#   ) +
+#   theme_minimal() +
+#   theme(
+#     axis.text.x = element_text(angle = 45, hjust = 1)
+#   )
+# 
+# ggsave(
+#   filename = "Outputs/malnutrition_seasonal_pattern.png",
+#   plot = seasonal_focus,
+#   width = 12,
+#   height = 7,
+#   dpi = 300,
+#   bg = "white"
+# )
+
+```
+
+```{r, warning=FALSE}
+library(tidyverse)
+library(sf)
+library(patchwork)
+library(scales)
+library(viridis)
+
+# Load subcounty shapefile
+kenya_subcounties <- st_read("gadm41_KEN_shp/gadm41_KEN_2.shp")  # Note: Level 2 is subcounty
+kenya_subcounties <- kenya_subcounties %>%
+  mutate(
+    NAME_1 = str_replace_all(NAME_1, "'", ""),
+    NAME_1 = str_replace_all(NAME_1, "-", " "),
+    NAME_1 = str_trim(NAME_1),
+    NAME_2 = str_replace_all(NAME_2, "'", ""),
+    NAME_2 = str_replace_all(NAME_2, "-", " "),
+    NAME_2 = str_trim(NAME_2)
+  )
+
+# Loading teh shapefil and cleaning the county names
+kenya_counties <- st_read("gadm41_KEN_shp/gadm41_KEN_1.shp")
+kenya_counties <- kenya_counties |>
+  mutate(NAME_1 = str_replace_all(NAME_1, "'", ""))|>
+  mutate(NAME_1 = str_replace_all(NAME_1, "-", " ")) |>
+  mutate(NAME_1 = str_trim(NAME_1))
+
+# Aggregate malnutrition data by subcounty (total across all years)
+malnutrition_subcounty <- khis_clean %>%
+  mutate(
+    county_clean = str_remove(county, " County"),
+    sub_county_clean = str_remove(sub_county, " Sub County")
+  ) %>%
+  group_by(county_clean, sub_county_clean) %>%
+  summarise(
+    total_cases = sum(malnutrition_5_yrs, na.rm = TRUE) +
+                  sum(moh_711_muac_6_59_months_severe_red, na.rm = TRUE) +
+                  sum(moh_711_muac_6_59_months_moderate_yellow, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Join with shapefile
+malnutrition_geo_subcounty <- kenya_subcounties %>%
+  left_join(
+    malnutrition_subcounty, 
+    by = c("NAME_1" = "county_clean", "NAME_2" = "sub_county_clean")
+  ) %>%
+  mutate(
+    total_cases = replace_na(total_cases, 0)  
+  )
+
+# PLOT 4 REPLACEMENT: Subcounty map showing total malnutrition burden
+p4_map <- ggplot(malnutrition_geo_subcounty) +
+  geom_sf(aes(fill = total_cases), color = "white", size = 0.1) +
+  scale_fill_distiller(
+    palette = "OrRd",
+    direction = 1,
+    labels = comma,
+    name = "Total Cases\n(2016-2025)"
+  ) +
+  labs(
+    title = "D. Malnutrition Distribution by Sub-County",
+    subtitle = "Total cumulative cases (2016-2025)"
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(face = "bold", size = 11),
+    plot.subtitle = element_text(size = 9, color = "grey50"),
+    legend.position = "right",
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8)
+  )
+
+# Update the combined plot (replacing the heatmap with the map)
+final_monthly_plot <- 
+  (p1_monthly / p2_seasonal) |
+  (p3_yoy / p4_map) +
+  plot_layout(widths = c(2, 1.5)) +
+  plot_annotation(
+    title = "Monthly Malnutrition Patterns in Kenya (2016-2025)",
+    subtitle = "Temporal, seasonal, and geographic dynamics",
+    caption = "Data source: Kenya Health Information System (KHIS) | Monthly and geographic aggregation",
+    theme = theme(
+      plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+      plot.subtitle = element_text(size = 11, color = "grey40", hjust = 0.5),
+      plot.caption = element_text(size = 8, color = "grey60", hjust = 0)
+    )
+  )
+
+# Save the main plot
+ggsave(
+  filename = "Outputs/malnutrition_monthly_geographic_analysis.png",
+  plot = final_monthly_plot,
+  width = 16,
+  height = 12,
+  dpi = 300,
+  bg = "white"
+)
+
+# ADDITIONAL: Create focused maps for subcounties within top 10 counties
+# Get top 10 counties
+top_10_counties <- county_rankings %>%
+  filter(rank <= 10) %>%
+  pull(county_clean)
+
+# Filter subcounties for top 10 counties
+top_counties_subcounty_data <- malnutrition_geo_subcounty %>%
+  filter(NAME_1 %in% top_10_counties) %>%
+  mutate(
+    county_label = factor(NAME_1, levels = top_10_counties)
+  )
+
+county_maps <- top_10_counties[1:6] %>%
+  map(function(county_name) {
+    county_data <- top_counties_subcounty_data %>%
+      filter(NAME_1 == county_name)
+    
+    county_boundary <- kenya_counties %>%
+      filter(NAME_1 == county_name)
+    
+    county_data <- county_data %>%
+      mutate(
+        centroid = st_centroid(geometry),
+        label_name = ifelse(nchar(NAME_2) > 12, 
+                           paste0(substr(NAME_2, 1, 10), "..."), 
+                           NAME_2)
+      )
+    
+    ggplot() +
+      geom_sf(data = county_boundary, fill = "grey95", color = "grey50", size = 1) +
+      geom_sf(data = county_data, aes(fill = total_cases), color = "white", size = 0.2) +
+      geom_sf_text(
+        data = county_data,
+        aes(label = label_name),
+        size = 2,           
+        color = "black",    
+        fontface = "bold",  
+        check_overlap = TRUE  
+      ) +
+      scale_fill_distiller(
+        palette = "OrRd",
+        direction = 1,
+        labels = comma,
+        name = "Cases",
+        n.breaks = 5,
+        guide = guide_colorbar(
+          barwidth = unit(0.4, "cm"),
+          barheight = unit(3, "cm"),
+          label.theme = element_text(size = 6, angle = 0),
+          title.theme = element_text(size = 7, angle = 90)
+        )
+      ) +
+      labs(
+        title = county_name,
+        subtitle = paste("Total:", comma(sum(county_data$total_cases, na.rm = TRUE)))
+      ) +
+      theme_void() +
+      theme(
+        plot.title = element_text(face = "bold", size = 10, hjust = 0.5),
+        plot.subtitle = element_text(size = 8, hjust = 0.5, color = "grey50"),
+        legend.position = "right",  # Changed to right
+        legend.title = element_text(size = 7),
+        legend.text = element_text(size = 6)
+      )
+  })
+
+# Combine county maps into a grid
+subcounty_detail_plot <- wrap_plots(county_maps, ncol = 3) +
+  plot_annotation(
+    title = "Sub-County Malnutrition Distribution in Top 6 Counties",
+    subtitle = "Detailed view of malnutrition burden within highest-burden counties",
+    caption = "Data: KHIS (2016-2025) | Each map shows sub-county level distribution",
+    theme = theme(
+      plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+      plot.subtitle = element_text(size = 11, color = "grey40", hjust = 0.5),
+      plot.caption = element_text(size = 8, color = "grey60", hjust = 0)
+    )
+  )
+
+# Save the subcounty detail plot
+ggsave(
+  filename = "Outputs/malnutrition_subcounty_detail.png",
+  plot = subcounty_detail_plot,
+  width = 12,
+  height = 8,
+  dpi = 300,
+  bg = "white"
+)
+
+# Create a summary table of top subcounties
+top_subcounties <- malnutrition_subcounty %>%
+  arrange(desc(total_cases)) %>%
+  slice_head(n = 20) %>%
+  mutate(rank = row_number()) %>%
+  gt() %>%
+  tab_header(
+    title = "Top 20 Sub-Counties by Malnutrition Burden",
+    subtitle = "Cumulative cases (2016-2025)"
+  ) %>%
+  fmt_number(
+    columns = total_cases,
+    decimals = 0,
+    use_seps = TRUE
+  ) %>%
+  cols_label(
+    rank = "Rank",
+    county_clean = "County",
+    sub_county_clean = "Sub-County",
+    total_cases = "Total Cases"
+  ) %>%
+  tab_style(
+    style = cell_fill(color = "#FFE6E6"),
+    locations = cells_body(rows = 1:5)
+  ) %>%
+  tab_style(
+    style = cell_fill(color = "#FFF4E6"),
+    locations = cells_body(rows = 6:10)
+  )
+
+gtsave(top_subcounties, "Outputs/top_subcounties_table.png", vwidth = 600)
+
+# Alternative: Create an interactive map for exploration
+library(leaflet)
+library(htmlwidgets)
+
+# Prepare data for leaflet
+map_data <- malnutrition_geo_subcounty %>%
+  st_transform(4326)  # Convert to WGS84 for leaflet
+
+# Create interactive map
+interactive_map <- leaflet(map_data) %>%
+  addProviderTiles(providers$CartoDB.Positron) %>%
+  addPolygons(
+    fillColor = ~colorNumeric("YlOrRd", domain = total_cases)(total_cases),
+    weight = 0.5,
+    opacity = 1,
+    color = "white",
+    fillOpacity = 0.7,
+    highlightOptions = highlightOptions(
+      weight = 2,
+      color = "#666",
+      fillOpacity = 0.9,
+      bringToFront = TRUE
+    ),
+    popup = ~paste0(
+      "<strong>County:</strong> ", NAME_1, "<br>",
+      "<strong>Sub-County:</strong> ", NAME_2, "<br>",
+      "<strong>Total Cases:</strong> ", comma(total_cases)
+    ),
+    label = ~paste0(NAME_2, ": ", comma(total_cases), " cases")
+  ) %>%
+  addLegend(
+    pal = colorNumeric("YlOrRd", domain = map_data$total_cases),
+    values = ~total_cases,
+    opacity = 0.7,
+    title = "Total Cases",
+    position = "bottomright"
+  )
+
+# Save interactive map
+saveWidget(interactive_map, "Outputs/malnutrition_subcounty_interactive.html")
+
+```
+
+```{r, warning=FALSE}
+library(tidyverse)
+library(sf)
+library(patchwork)
+library(scales)
+
+# Load subcounty shapefile
+kenya_subcounties <- st_read("gadm41_KEN_shp/gadm41_KEN_2.shp")  # Level 2 is subcounty
+kenya_subcounties <- kenya_subcounties %>%
+  mutate(
+    NAME_1 = str_replace_all(NAME_1, "'", ""),
+    NAME_1 = str_replace_all(NAME_1, "-", " "),
+    NAME_1 = str_trim(NAME_1),
+    NAME_2 = str_replace_all(NAME_2, "'", ""),
+    NAME_2 = str_replace_all(NAME_2, "-", " "),
+    NAME_2 = str_trim(NAME_2)
+  )
+
+# Aggregate malnutrition data by subcounty (total across all years)
+malnutrition_subcounty <- khis_clean %>%
+  mutate(
+    county_clean = str_remove(county, " County"),
+    sub_county_clean = str_remove(sub_county, " Sub County")
+  ) %>%
+  group_by(county_clean, sub_county_clean) %>%
+  summarise(
+    total_cases = sum(malnutrition_5_yrs, na.rm = TRUE) +
+                  sum(moh_711_muac_6_59_months_severe_red, na.rm = TRUE) +
+                  sum(moh_711_muac_6_59_months_moderate_yellow, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Join with shapefile
+malnutrition_geo_subcounty <- kenya_subcounties %>%
+  left_join(
+    malnutrition_subcounty, 
+    by = c("NAME_1" = "county_clean", "NAME_2" = "sub_county_clean")
+  ) %>%
+  mutate(
+    total_cases = replace_na(total_cases, 0)
+  )
+
+# PLOT 4 REPLACEMENT: Subcounty map with OrRd palette (same as your example)
+p4_map <- ggplot(malnutrition_geo_subcounty) +
+  geom_sf(aes(fill = total_cases), color = "white", size = 0.1) +
+  scale_fill_distiller(
+    palette = "OrRd", 
+    direction = 1,
+    labels = comma,
+    name = "Total Cases\n(2016-2024)"
+  ) +
+  labs(
+    title = "D. Malnutrition Distribution by Sub-County",
+    subtitle = "Total cumulative cases (2016-2024)"
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(face = "bold", size = 11),
+    plot.subtitle = element_text(size = 9, color = "grey50"),
+    legend.position = "right",
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 8)
+  )
+
+# Update the combined plot
+final_monthly_plot <- 
+  (p1_monthly / p2_seasonal) |
+  (p3_yoy / p4_map) +
+  plot_layout(widths = c(2, 1.5)) +
+  plot_annotation(
+    title = "Monthly Malnutrition Patterns in Kenya (2016-2025)",
+    subtitle = "Temporal, seasonal, and geographic dynamics",
+    caption = "Data source: Kenya Health Information System (KHIS) | Monthly and geographic aggregation",
+    theme = theme(
+      plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+      plot.subtitle = element_text(size = 11, color = "grey40", hjust = 0.5),
+      plot.caption = element_text(size = 8, color = "grey60", hjust = 0)
+    )
+  )
+
+# Save the main plot
+ggsave(
+  filename = "Outputs/malnutrition_monthly_geographic_analysis.png",
+  plot = final_monthly_plot,
+  width = 16,
+  height = 12,
+  dpi = 300,
+  bg = "white"
+)
+
+# ADDITIONAL: Create focused maps for TOP 9 COUNTIES (increased from 6)
+# Get top 9 counties
+top_9_counties <- county_rankings %>%
+  filter(rank <= 9) %>%
+  pull(county_clean)
+
+# Load county boundaries for context
+kenya_counties <- st_read("gadm41_KEN_shp/gadm41_KEN_1.shp")
+kenya_counties <- kenya_counties %>%
+  mutate(
+    NAME_1 = str_replace_all(NAME_1, "'", ""),
+    NAME_1 = str_replace_all(NAME_1, "-", " "),
+    NAME_1 = str_trim(NAME_1)
+  )
+
+# Filter subcounties for top 9 counties
+top_counties_subcounty_data <- malnutrition_geo_subcounty %>%
+  filter(NAME_1 %in% top_9_counties) %>%
+  mutate(
+    county_label = factor(NAME_1, levels = top_9_counties)
+  )
+
+# Create individual maps for each top county (9 counties)
+county_maps <- top_9_counties %>%
+  map(function(county_name) {
+    county_data <- top_counties_subcounty_data %>%
+      filter(NAME_1 == county_name)
+    
+    # Get county boundary for context
+    county_boundary <- kenya_counties %>%
+      filter(NAME_1 == county_name)
+    
+    # Calculate nice breaks for THIS SPECIFIC county's data (not shared)
+    max_val <- max(county_data$total_cases, na.rm = TRUE)
+    min_val <- min(county_data$total_cases, na.rm = TRUE)
+    
+    # Create 4 nice rounded breaks specific to this county
+    nice_breaks <- pretty(c(min_val, max_val), n = 4)
+    
+    # Calculate total for subtitle
+    county_total <- sum(county_data$total_cases, na.rm = TRUE)
+    
+    # Add label names and centroids
+    county_data <- county_data %>%
+      mutate(
+        # Shorten long subcounty names if needed
+        label_name = case_when(
+          nchar(NAME_2) > 15 ~ paste0(substr(NAME_2, 1, 13), ".."),
+          TRUE ~ NAME_2
+        )
+      )
+    
+    ggplot() +
+      geom_sf(data = county_boundary, fill = "grey95", color = "grey50", size = 1) +
+      geom_sf(data = county_data, aes(fill = total_cases), color = "white", size = 0.2) +
+      # Add subcounty names
+      geom_sf_text(
+        data = county_data,
+        aes(label = label_name),
+        size = 1.8,           # Slightly smaller for 9 maps
+        color = "black",    
+        fontface = "bold",  
+        check_overlap = TRUE  
+      ) +
+      scale_fill_distiller(
+        palette = "OrRd",
+        direction = 1,
+        labels = comma,
+        name = "Cases",
+        breaks = nice_breaks,  # Use county-specific breaks
+        limits = c(min(nice_breaks), max(nice_breaks)),  # County-specific limits
+        guide = guide_colorbar(
+          barwidth = unit(0.4, "cm"),   # Narrow bar (vertical)
+          barheight = unit(3, "cm"),    # Tall bar (vertical)
+          label.position = "right",     # Labels on the right
+          title.position = "top",       # Title on top
+          title.hjust = 0.5,            # Center title
+          nbin = 100                    # Smooth gradient
+        )
+      ) +
+      labs(
+        title = county_name,
+        subtitle = paste("Total:", comma(county_total), "cases")
+      ) +
+      theme_void() +
+      theme(
+        plot.title = element_text(face = "bold", size = 10, hjust = 0.5),
+        plot.subtitle = element_text(size = 8, hjust = 0.5, color = "grey50"),
+        legend.position = "right",           # Changed to right
+        legend.direction = "vertical",       # Changed to vertical
+        legend.title = element_text(size = 7, hjust = 0.5),
+        legend.text = element_text(size = 6, hjust = 0),
+        legend.margin = margin(l = 2, r = 2)
+      )
+  })
+# Combine county maps into a 3x3 grid
+subcounty_detail_plot <- wrap_plots(county_maps, ncol = 3) +
+  plot_annotation(
+    title = "Sub-County Malnutrition Distribution in Top 9 Counties",
+    subtitle = "Detailed view of malnutrition burden within highest-burden counties",
+    caption = "Data: KHIS (2016-2025) | Each map shows sub-county level distribution ",
+    theme = theme(
+      plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+      plot.subtitle = element_text(size = 11, color = "grey40", hjust = 0.5),
+      plot.caption = element_text(size = 8, color = "grey60", hjust = 0)
+    )
+  )
+
+# Save the subcounty detail plot
+ggsave(
+  filename = "Outputs/malnutrition_subcounty_detail_top9.png",
+  plot = subcounty_detail_plot,
+  width = 12,
+  height = 10,  # Increased height for 3x3 grid
+  dpi = 300,
+  bg = "white"
+)
+
+# Create a summary table of top subcounties within the top 9 counties
+top_subcounties_filtered <- malnutrition_subcounty %>%
+  filter(county_clean %in% top_9_counties) %>%
+  arrange(desc(total_cases)) %>%
+  slice_head(n = 30) %>%
+  mutate(rank = row_number()) %>%
+  gt() %>%
+  tab_header(
+    title = "Top 30 Sub-Counties by Malnutrition Burden",
+    subtitle = "Within the 9 highest-burden counties (2016-2025)"
+  ) %>%
+  fmt_number(
+    columns = total_cases,
+    decimals = 0,
+    use_seps = TRUE
+  ) %>%
+  cols_label(
+    rank = "Rank",
+    county_clean = "County",
+    sub_county_clean = "Sub-County",
+    total_cases = "Total Cases"
+  ) %>%
+  tab_style(
+    style = cell_fill(color = "#FFE6E6"),
+    locations = cells_body(rows = 1:10)
+  ) %>%
+  tab_style(
+    style = cell_fill(color = "#FFF4E6"),
+    locations = cells_body(rows = 11:20)
+  ) %>%
+  tab_style(
+    style = cell_fill(color = "#FFFACD"),
+    locations = cells_body(rows = 21:30)
+  )
+
+gtsave(top_subcounties_filtered, "Outputs/top_subcounties_table_filtered.png", vwidth = 600)
+
+# Alternative: Create a comparative bar plot showing top subcounties
+top_20_subcounties_plot <- malnutrition_subcounty %>%
+  arrange(desc(total_cases)) %>%
+  slice_head(n = 20) %>%
+  mutate(
+    sub_county_label = paste0(sub_county_clean, "\n(", county_clean, ")"),
+    sub_county_label = fct_reorder(sub_county_label, total_cases)
+  ) %>%
+  ggplot(aes(x = total_cases, y = sub_county_label)) +
+  geom_col(fill = "#FD8D3C") +  # Orange-red color from OrRd palette
+  geom_text(aes(label = comma(total_cases)), hjust = -0.1, size = 3) +
+  scale_x_continuous(labels = comma, expand = c(0, 0, 0.1, 0)) +
+  labs(
+    title = "Top 20 Sub-Counties by Malnutrition Burden",
+    subtitle = "Total cases from 2016-2025",
+    x = "Total Cases",
+    y = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 12),
+    plot.subtitle = element_text(size = 10, color = "grey50"),
+    axis.text.y = element_text(size = 8),
+    panel.grid.major.y = element_blank()
+  )
+
+ggsave(
+  filename = "Outputs/top_20_subcounties_barplot.png",
+  plot = top_20_subcounties_plot,
+  width = 10,
+  height = 8,
+  dpi = 300,
+  bg = "white"
+)
+```
+
+
+## We can now visualize the top 10 countis affected in Kenya by malnutrition
+
+```{r, echo=FALSE}
+
+library(gt)
+library(tidyverse)
+
+# Create the summary table
+malnutrition_table <- khis_long |>
+  group_by(county, indicator_readable) |>
+  summarise(Total = sum(round(value, 0), na.rm = TRUE), .groups = "drop") |>
+  pivot_wider(names_from = indicator_readable,
+              values_from = Total,
+              values_fill = 0) |>
+  mutate(Total_cases = rowSums(across(where(is.numeric)))) |>
+  arrange(desc(Total_cases)) |>
+  slice_head(n = 10)
+
+# Create beautiful gt table
+beautiful_table <- malnutrition_table |>
+  gt() |>
+  tab_header(
+    title = md("**Top 10 Counties by Malnutrition Cases**"),
+    subtitle = md("*Kenya Health Information System (2016-2024)*")
+  ) |>
+  # Format numbers with commas
+  fmt_number(
+    columns = where(is.numeric),
+    decimals = 0,
+    use_seps = TRUE
+  ) |>
+  # Style the header
+  tab_style(
+    style = list(
+      cell_fill(color = "#1e3a8a"),
+      cell_text(color = "white", weight = "bold", size = px(16))
+    ),
+    locations = cells_title()
+  ) |>
+  # Style column labels
+  tab_style(
+    style = list(
+      cell_fill(color = "#3b82f6"),
+      cell_text(color = "white", weight = "bold")
+    ),
+    locations = cells_column_labels()
+  ) |>
+  # Style the Total column
+  tab_style(
+    style = list(
+      cell_fill(color = "#fef3c7"),
+      cell_text(weight = "bold")
+    ),
+    locations = cells_body(columns = Total_cases)
+  ) |>
+  # Highlight top 3 counties
+  tab_style(
+    style = list(
+      cell_fill(color = "#fee2e2")
+    ),
+    locations = cells_body(rows = 1:3)
+  ) |>
+  # Add data color scale for total cases
+  data_color(
+    columns = Total_cases,
+    colors = scales::col_numeric(
+      palette = c("#fff7ed", "#fb923c", "#dc2626"),
+      domain = NULL
+    )
+  ) |>
+  # Rename columns for better readability
+  cols_label(
+    county = "County",
+    Total_cases = "Total Cases"
+  ) |>
+  # Add footnote
+  tab_footnote(
+    footnote = "Data aggregated from all available time periods",
+    locations = cells_title(groups = "title")
+  ) |>
+  # Set column widths
+  cols_width(
+    county ~ px(150),
+    Total_cases ~ px(120),
+    everything() ~ px(100)
+  ) |>
+  # Table options
+  tab_options(
+    table.font.size = px(12),
+    heading.title.font.size = px(18),
+    heading.subtitle.font.size = px(14),
+    table.width = pct(100)
+  )
+
+beautiful_table
+
+
+```
+
+
+```{r, echo=FALSE}
+
+# Reshape malnutrition_table to long format
+malnutrition_long <- malnutrition_table %>%
+ dplyr:: select(-Total_cases) %>%
+  pivot_longer(cols = -county,
+               names_to = "indicator_readable",
+               values_to = "cases")
+
+# Plot stacked bar chart
+p_1 <- ggplot(malnutrition_long,
+            aes(
+              x = reorder(county, -cases),
+              y = cases,
+              fill = indicator_readable,
+              text = paste0(
+                "County: ", county, "<br>",
+                "Indicator: ", indicator_readable, "<br>",
+                "Cases: ", format(cases, big.mark = ",")
+              )
+            )) +
+  geom_bar(stat = "identity") +
+  labs(title = "Top 10 Counties Most Affected by Malnutrition (2016-2025)",
+       x = "County",
+       y = "Number of Cases",
+       fill = "Malnutrition Indicator") +
+  scale_fill_manual(
+    values = c(
+      "Moderate Malnutrition (6-59 Months)" = "orange",
+      "Severe Malnutrition (6-59 Months)" = "red",
+      "Malnutrition (Over 5 years)" = "black"
+    )
+  ) +
+  theme_classic() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1,
+      color = "black"
+    )
+  )
+
+ggplotly(p_1, tooltip = "text")
+
+```
+
+
+
+
+
+
+```{r, message=FALSE, warning=FALSE, results='hide', echo=FALSE}
+# Loading teh shapefil and cleaning the county names
+kenya_counties <- st_read("gadm41_KEN_shp/gadm41_KEN_1.shp")
+kenya_counties <- kenya_counties |>
+  mutate(NAME_1 = str_replace_all(NAME_1, "'", ""))|>
+  mutate(NAME_1 = str_replace_all(NAME_1, "-", " ")) |>
+  mutate(NAME_1 = str_trim(NAME_1))
+
+# we can aggregate based on year and county
+malnutrition_summary <- khis_long |>
+  group_by(county, year) |>
+  summarise(total_cases = sum(value, na.rm = TRUE), .groups = "drop")
+
+# let's now join the shape file with the khis data
+# but first we expand shapefile for each year
+years <- unique(malnutrition_summary$year)
+kenya_years <- expand.grid(NAME_1 = kenya_counties$NAME_1, year = years)
+
+# we can now join it peacefully
+malnutrition_geo <- kenya_years |>
+  left_join(malnutrition_summary, by = c("NAME_1" = "county", "year"))|>
+  left_join(kenya_counties, by = "NAME_1") 
+  
+
+# malnutrition_geo <- malnutrition_summary |>
+#   left_join(kenya_counties)
+
+malnutrition_geo <- malnutrition_geo |>
+  st_as_sf(sf_column_name = "geometry", crs = st_crs(kenya_counties))
+
+
+```
+
+
+```{r, message=FALSE, warning=FALSE, results='hide', echo=FALSE}
+
+malnutrition_ke <- khis_long |>
+  group_by(county, indicator_readable) |>
+  summarise(Total = sum(round(value, 0), na.rm =  TRUE), .groups = "drop") |>
+  pivot_wider(names_from = indicator_readable,
+              values_from = Total,
+              values_fill = 0) |>
+  mutate(Total_cases = rowSums(across(where(is.numeric))))
+  
+  
+malnutrition_kenya_map <- kenya_years |>
+  left_join(malnutrition_ke, by = c("NAME_1" = "county")) |>
+  left_join(kenya_counties, by = "NAME_1") |>
+  st_as_sf(sf_column_name = "geometry", crs = st_crs(kenya_counties))
+
+ggplot(malnutrition_kenya_map) +
+  geom_sf(aes(fill = Total_cases)) +
+  geom_sf_text(aes(label = NAME_1), size = 2.5, color = "black")+
+  scale_fill_distiller(palette = "OrRd", direction = 1) +
+  labs(
+    title = "Total Malnutrition Cases by County in Kenya (2016–2025)",
+    fill = "Total Cases"
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14)
+  )
+
+
+```
+
+
+
+
+# Combine the bar graph and the kenyan map hotspots for malnutrition
+ 
+```{r, message=FALSE, warning=FALSE, results='hide', echo=FALSE}
+
+# Summarize total malnutrition cases
+malnutrition_all <- khis_long |>
+  group_by(county, indicator_readable) |>
+  summarise(Total = sum(round(value, 0), na.rm = TRUE), .groups = "drop") |>
+  pivot_wider(names_from = indicator_readable,
+              values_from = Total,
+              values_fill = 0) |>
+  mutate(Total_cases = rowSums(across(where(is.numeric)))) |>
+  arrange(Total_cases)
+
+# Long format for plotting
+malnutrition_long <- malnutrition_all |>
+  dplyr:: select(-Total_cases) |>
+  pivot_longer(cols = -county,
+               names_to = "indicator_readable",
+               values_to = "cases") |>
+  mutate(county = factor(county, levels = malnutrition_all$county))
+
+max_cases <- max(malnutrition_long$cases, na.rm = TRUE)
+
+
+# Bar plot
+p_1 <- ggplot(malnutrition_long,
+              aes(x = county, y = cases, fill = indicator_readable)) +
+  geom_bar(stat = "identity") +
+  geom_vline(xintercept = 37.5, linetype = "dotted", size = 1.0, color = "black") +
+  annotate("text", x = 42.5, y = max_cases * 1.05,
+           label = "Top 10 Counties", size = 4, color = "red") +
+  labs(x = "County", y = "Number of Cases", fill = "Malnutrition Indicator") +
+  scale_fill_manual(values = c(
+    "Moderate Malnutrition (6-59 Months)" = "orange",
+    "Severe Malnutrition (6-59 Months)" = "red",
+    "Malnutrition (Over 5 years)" = "black"
+  )) +
+  coord_flip() +
+  theme_classic() +
+  theme(
+    plot.title = element_blank(),
+    legend.position = "bottom",
+    axis.text.x = element_text(color = "black"),
+    axis.text.y = element_text(color = "black", size = 7.5),
+    legend.title = element_text(face = "bold"),
+    plot.margin = margin(20, 20, 20, 20)
+  )
+
+
+# Map plot
+malnutrition_kenya_map <- kenya_years |>
+  left_join(malnutrition_all, by = c("NAME_1" = "county")) |>
+  left_join(kenya_counties, by = "NAME_1") |>
+  st_as_sf(sf_column_name = "geometry", crs = st_crs(kenya_counties))
+
+p_2 <- ggplot(malnutrition_kenya_map) +
+  geom_sf(aes(fill = Total_cases)) +
+  scale_fill_distiller(palette = "OrRd", direction = 1) +
+  labs(fill = "Total Cases") +
+  theme_void() +
+  theme(legend.position = "none")  # Remove legend for inset plot
+
+# Combine with inset 
+final_plot <- p_1 +
+  inset_element(
+    p_2,
+    left = 0.6,   
+    bottom = 0.2, 
+    right = 0.98,
+    top = 0.78,   # raises the top edge to center the map vertically
+    align_to = "full"
+  ) +
+  plot_annotation(
+    title = "Malnutrition Burden in Kenya by County (2016–2025)",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5)
+    )
+  )
+
+# Display the final plot
+final_plot
+
+ggsave(
+  filename = "Outputs/mal_burden_by_county.png",  # filename first
+  plot = final_plot,                               # plot second
+  width = 10, 
+  height = 6, 
+  dpi = 300
+)
+
+```
+
+
+
+```{r, message=FALSE, warning=FALSE, results='hide', echo=FALSE}
+
+# Fix geometry type 
+# malnutrition_geo <- st_cast(malnutrition_geo, "MULTIPOLYGON")
+
+# let's try plotting the map
+ggplot(malnutrition_geo) +
+  geom_sf(aes(fill = total_cases),
+          color = "white",
+          size = 0.2
+              ) +
+  scale_fill_distiller(palette = "OrRd",
+                       direction = 1) +
+  # na.value = "grey90")+
+  facet_wrap( ~ year, ncol = 5) +
+  labs(title = "Total Malnutrition Cases by County and Year (2016-2025)", fill = "Total Cases") +
+  theme_void() +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14))
+```
+
+
+
+# creating the kenyan map with it's counties and malnutrition cases 
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+# we summarize by county, year and indicator
+malnutrition_long <- khis_long |>
+  filter(indicator_readable %in% c("Severe Malnutrition (6-59 Months)","Moderate Malnutrition (6-59 Months)", "Malnutrition (Over 5 years)" ))|>
+  group_by(county, year, indicator_readable) |>
+  summarise(total_cases = sum(value, na.rm = TRUE), .groups = "drop")
+
+# let's expand the shapefile
+years <- unique(malnutrition_long$year)
+indicators <- unique(malnutrition_long$indicator_readable)
+kenya_expanded <- expand.grid(NAME_1 = kenya_counties$NAME_1, year = years, indicator_readable = indicators)
+
+
+# now let's join them
+malnutrition_geo_ind <-kenya_expanded |>
+  left_join(malnutrition_long, by = c("NAME_1" = "county", "year", "indicator_readable"))|>
+  left_join(kenya_counties, by = "NAME_1")|>
+  st_as_sf(sf_column_name = "geometry", crs = st_crs(kenya_counties))
+
+
+```
+
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+##Now we can do the plotting
+
+min_val <- min(malnutrition_geo_ind$total_cases, na.rm = TRUE)
+max_val <- max(malnutrition_geo_ind$total_cases, na.rm = TRUE)
+
+ggplot(filter(malnutrition_geo_ind, indicator_readable == "Severe Malnutrition (6-59 Months)"))+
+  geom_sf(aes(fill = total_cases),
+          color = "white",
+          size = 0.2,
+          limits = c(min_val, max_val))+
+  scale_fill_distiller(palette = "OrRd", direction = 1, na.value = "grey90")+
+  facet_wrap(~year, ncol = 5)+
+  labs(
+    title = "Severe Malnutrition Cases by County and Year (2016–2025)",
+    fill = "Total Cases"
+  ) +
+  theme_void()+
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14)
+  )
+
+```
+
+```{r interactive map,warning = FALSE, echo=FALSE}
+
+min_val <- min(malnutrition_geo_ind$total_cases, na.rm = TRUE)
+max_val <- max(malnutrition_geo_ind$total_cases, na.rm = TRUE)
+
+ggplot(
+  filter(
+    malnutrition_geo_ind,
+    indicator_readable == "Moderate Malnutrition (6-59 Months)"
+  )
+) +
+  geom_sf(
+    aes(fill = total_cases),
+    color = "white",
+    size = 0.2,
+    limits = c(min_val, max_val)
+  ) +
+  scale_fill_distiller(palette = "OrRd",
+                       direction = 1,
+                       na.value = "grey90") +
+  facet_wrap( ~ year, ncol = 5) +
+  labs(title = "Moderate Malnutrition Cases by County and Year (2016–2025)", fill = "Total Cases") +
+  theme_void() +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14))
+
+```
+
+
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+min_val <- min(malnutrition_geo_ind$total_cases, na.rm = TRUE)
+max_val <- max(malnutrition_geo_ind$total_cases, na.rm = TRUE)
+
+ggplot(filter(malnutrition_geo_ind, indicator_readable == "Malnutrition (Over 5 years)"))+
+  geom_sf(aes(fill = total_cases),
+          color = "white",
+          size = 0.2,
+          limits = c(min_val, max_val))+
+  scale_fill_distiller(palette = "OrRd", direction = 1, na.value = "grey90")+
+  facet_wrap(~year, ncol = 5)+
+  labs(
+    title = "Malnutrition (Over 5 Years) Cases by County and Year (2016–2025)",
+    fill = "Total Cases"
+  ) +
+  theme_void()+
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14)
+  )
+
+```
+
+
+## Here we are tryoing to have an animation plot whereby the user can select the county they wnat to view over the years monthly wise, we also include a slider animation from 2016 to 2025
+
+```{r}
+# 
+# # Step 1: Prepare dataset with readable names matching custom_colors
+# khis_monthly <- khis_clean %>%
+#   mutate(
+#     month = month(new_period, label = TRUE, abbr = TRUE),
+#     year = year(new_period)
+#   ) %>%
+#   dplyr:: select(
+#     county, year, month,
+#     moderate = moh_711_muac_6_59_months_moderate_yellow,
+#     severe = moh_711_muac_6_59_months_severe_red,
+#     over_5 = malnutrition_5_yrs
+#   ) %>%
+#   pivot_longer(
+#     cols = c(moderate, severe, over_5),
+#     names_to = "indicator",
+#     values_to = "value"
+#   ) %>%
+#   mutate(indicator_readable = case_when(
+#     indicator == "moderate" ~ "Moderate Malnutrition (6-59 Months)",
+#     indicator == "severe" ~ "Severe Malnutrition (6-59 Months)",
+#     indicator == "over_5" ~ "Malnutrition (Over 5 years)"
+#   ))
+# 
+# # Step 2: Top 10 counties
+# top10 <- khis_monthly %>%
+#   group_by(county) %>%
+#   summarise(total = sum(value, na.rm = TRUE)) %>%
+#   slice_max(total, n = 10) %>%
+#   pull(county)
+# 
+# khis_top10 <- khis_monthly %>%
+#   filter(county %in% top10) %>%
+#   mutate(month = factor(month, levels = month.abb, ordered = TRUE))
+# 
+# # Step 3: Summarize plot data
+# plot_data <- khis_top10 %>%
+#   group_by(county, year, month, indicator_readable) %>%
+#   summarise(value = sum(value, na.rm = TRUE), .groups = "drop")
+# 
+# # Step 4: Define custom colors
+# custom_colors <- c(
+#   "Severe Malnutrition (6-59 Months)" = "red",
+#   "Moderate Malnutrition (6-59 Months)" = "orange",
+#   "Malnutrition (Over 5 years)" = "black"
+# )
+# 
+# # Step 5: Create initial plot
+# plot <- plot_ly()
+# 
+# counties <- unique(plot_data$county)
+# indicators <- unique(plot_data$indicator_readable)
+# 
+# # Add traces (3 per county × animated over year)
+# for (c in counties) {
+#   for (ind in indicators) {
+#     df <- plot_data %>%
+#       filter(county == c, indicator_readable == ind)
+# 
+#     plot <- plot %>%
+#       add_trace(
+#         data = df,
+#         x = ~month,
+#         y = ~value,
+#         frame = ~year,
+#         type = "scatter",
+#         mode = "lines+markers",
+#         name = ind,
+#         line = list(color = custom_colors[ind]),
+#         marker = list(color = custom_colors[ind], size = 6),
+#         hoverinfo = "text",
+#         text = ~paste(
+#         "County:", county, "<br>",
+#         "Indicator:", indicator_readable, "<br>",
+#         "Month:", month, "<br>",
+#         "Year:", year, "<br>",
+#         "Value:", round(value, 0)
+#         ),
+#         visible = ifelse(c == counties[1], TRUE, FALSE),
+#         legendgroup = ind,
+#         showlegend = c == counties[1]
+#       )
+#   }
+# }
+# 
+# # Step 6: Dropdown menu with title change using annotations
+# dropdown <- list(
+#   list(
+#     active = 0,
+#     buttons = lapply(seq_along(counties), function(i) {
+#       vis <- rep(FALSE, length(plot$x$data))
+#       inds_per_county <- length(indicators)
+#       start <- (i - 1) * inds_per_county + 1
+#       end <- i * inds_per_county
+#       vis[start:end] <- TRUE
+# 
+#       list(
+#         method = "update",
+#         args = list(
+#           list(
+#             visible = vis,
+#             annotations = list(
+#               list(
+#                 text = paste0("<b>Malnutrition Trends in ", counties[i], "</b>"),
+#                 x = 0.5,
+#                 y = 1.05,
+#                 xref = "paper",
+#                 yref = "paper",
+#                 showarrow = FALSE,
+#                 font = list(size = 20, family = "Arial", color = "black"),
+#                 align = "center"
+#               )
+#             )
+#           )
+#         ),
+#         label = counties[i]
+#       )
+#     })
+#   )
+# )
+# 
+# 
+# # Step 7: Final layout using annotations 
+# plot <- plot %>%
+#   layout(
+#     annotations = list(
+#       list(
+#         text = paste0("<b>Malnutrition Trends in ", counties[1], "</b>"),
+#         x = 0.5,
+#         y = 1.15,
+#         xref = "paper",
+#         yref = "paper",
+#         showarrow = FALSE,
+#         font = list(size = 20, family = "Arial", color = "black"),
+#         align = "center"
+#       )
+#     ),
+#     xaxis = list(
+#       title = "Month",
+#       categoryorder = "array",
+#       categoryarray = month.abb,
+#       tickmode = "array",
+#       tickvals = month.abb,
+#       ticktext = month.abb
+#       ),
+#     yaxis = list(title = "Number of Cases", range = c(0, 4500)),
+#     updatemenus = dropdown,
+#     hoverlabel = list(font = list(size = 12)),
+#     legend = list(title = list(text = "Indicator")),
+#     plot_bgcolor = "white",
+#     paper_bgcolor = "#F9F9F9",
+#     margin = list(t = 100)  
+#   ) %>%
+#   animation_opts(
+#     frame = 2500,
+#     transition = 2000,
+#     redraw = TRUE
+#   )
+# 
+# plot
+
+
+```
+
+
+
+
+```{r}
+
+# Step 1: Prepare dataset with readable names matching custom_colors
+khis_monthly <- khis_clean %>%
+  mutate(month = month(new_period, label = TRUE, abbr = TRUE),
+         year = year(new_period)) %>%
+  dplyr:: select(
+    county,
+    year,
+    month,
+    moderate = moh_711_muac_6_59_months_moderate_yellow,
+    severe = moh_711_muac_6_59_months_severe_red,
+    over_5 = malnutrition_5_yrs
+  ) %>%
+  pivot_longer(
+    cols = c(moderate, severe, over_5),
+    names_to = "indicator",
+    values_to = "value"
+  ) %>%
+  mutate(
+    indicator_readable = case_when(
+      indicator == "moderate" ~ "Moderate Malnutrition (6-59 Months)",
+      indicator == "severe" ~ "Severe Malnutrition (6-59 Months)",
+      indicator == "over_5" ~ "Malnutrition (Over 5 years)"
+    )
+  )
+
+# Step 2: Top 10 counties
+top10 <- khis_monthly %>%
+  group_by(county) %>%
+  summarise(total = sum(value, na.rm = TRUE)) %>%
+  slice_max(total, n = 10) %>%
+  pull(county)
+
+khis_top10 <- khis_monthly %>%
+  filter(county %in% top10) %>%
+  mutate(month = factor(month, levels = month.abb, ordered = TRUE))
+
+# Step 3: Summarize plot data
+plot_data <- khis_top10 %>%
+  group_by(county, year, month, indicator_readable) %>%
+  summarise(value = sum(value, na.rm = TRUE), .groups = "drop")
+
+# Step 4: Define custom colors
+custom_colors <- c(
+  "Severe Malnutrition (6-59 Months)" = "red",
+  "Moderate Malnutrition (6-59 Months)" = "orange",
+  "Malnutrition (Over 5 years)" = "black"
+)
+
+# Step 5: Create initial plot
+plot <- plot_ly()
+
+counties <- unique(plot_data$county)
+indicators <- unique(plot_data$indicator_readable)
+
+# Add traces (3 per county × animated over year)
+for (c in counties) {
+  for (ind in indicators) {
+    df <- plot_data %>%
+      filter(county == c, indicator_readable == ind)
+    
+    # Create hover text specific to this county and indicator
+    df <- df %>%
+      mutate(
+        hover_text = paste(
+          "Indicator:",
+          indicator_readable,
+          "<br>",
+          "Month:",
+          month,
+          "<br>",
+          "Year:",
+          year,
+          "<br>",
+          "Value:",
+          round(value, 0)
+        )
+      )
+    
+    plot <- plot %>%
+      add_trace(
+        data = df,
+        x = ~ month,
+        y = ~ value,
+        frame = ~ year,
+        type = "scatter",
+        mode = "lines+markers",
+        name = ind,
+        line = list(color = custom_colors[ind]),
+        marker = list(color = custom_colors[ind], size = 6),
+        hoverinfo = "text",
+        text = ~ hover_text,
+        # <- dynamic column reference
+        visible = (c == counties[1]),
+        legendgroup = ind,
+        showlegend = (c == counties[1])
+      )
+    
+  }
+}
+
+# Step 6: Create dropdown menu
+dropdown <- list(list(
+  active = 0,
+  buttons = lapply(seq_along(counties), function(i) {
+    # Calculate which traces to show/hide
+    traces_to_show <- seq((i - 1) * length(indicators) + 1, i * length(indicators))
+    visibility <- rep(FALSE, length(counties) * length(indicators))
+    visibility[traces_to_show] <- TRUE
+    
+    list(method = "update",
+         args = list(list(visible = visibility), list(annotations = list(
+           list(
+             text = paste0("<b>Malnutrition Trends in ", counties[i], "</b>"),
+             x = 0.5,
+             y = 1.05,
+             xref = "paper",
+             yref = "paper",
+             showarrow = FALSE,
+             font = list(
+               size = 20,
+               family = "Arial",
+               color = "black"
+             ),
+             align = "center"
+           )
+         ))),
+         label = counties[i])
+  })
+))
+
+# Step 7: Final layout
+plot <- plot %>%
+  layout(
+    annotations = list(
+      list(
+        text = paste0("<b>Malnutrition Trends in ", counties[1], "</b>"),
+        x = 0.5,
+        y = 1.05,
+        xref = "paper",
+        yref = "paper",
+        showarrow = FALSE,
+        font = list(
+          size = 20,
+          family = "Arial",
+          color = "black"
+        ),
+        align = "center"
+      )
+    ),
+    xaxis = list(
+      title = "Month",
+      categoryorder = "array",
+      categoryarray = month.abb,
+      tickmode = "array",
+      tickvals = month.abb,
+      ticktext = month.abb
+    ),
+    yaxis = list(title = "Number of Cases", range = c(0, 4500)),
+    updatemenus = dropdown,
+    hoverlabel = list(font = list(size = 12)),
+    legend = list(title = list(text = "Indicator")),
+    plot_bgcolor = "white",
+    paper_bgcolor = "#F9F9F9",
+    margin = list(t = 100)
+  ) %>%
+  animation_opts(frame = 2500,
+                 transition = 2000,
+                 redraw = TRUE)
+
+plot
+
+```
+
+```{r}
+
+
+
+
+```
+
+
+
+
+
+
+
+################################################################################
+################################################################################
+################################################################################
+## Data from MoH Reports
+################################################################################
+################################################################################
+################################################################################
+```{r, warning=FALSE}
+
+library(bulkreadr)
+
+moh_mal <- read_excel_workbook(
+  "Malnutrition_merge.xlsx",
+  .id = "sheet",
+  col_types = "text"
+)|>
+  clean_names()
+
+# let's do some cleaning
+moh_mal <- moh_mal |>
+  mutate(across(everything(), ~str_trim(.)))
+
+# Standardize month and make a robust month_num + date
+moh_mal <- moh_mal %>%
+  mutate(
+    month = str_trim(month),
+    # Accept "Feb" or full names like "February"
+    month_num = coalesce(match(month, month.abb), match(month, month.name)),
+    month_num = as.integer(month_num),
+    year = parse_number(year),
+    date = make_date(year, month_num, 1)
+  )
+
+
+# Convert caseload columns to numeric safely
+num_cols <- c("gam_caseload_6_59","mam_caseload_6_59","sam_caseload_6_59",
+              "pregnant_breastfeeding_women_caseload")
+moh_mal <- moh_mal %>%
+  mutate(across(all_of(num_cols), ~parse_number(.)))
+
+write.csv(moh_mal, "moh_mal.csv", row.names = FALSE)
+
+```
+
+
+
+```{r}
+# Quick data quality check: does GAM == MAM + SAM?
+gam_check <- moh_mal %>%
+  mutate(gam_from_parts = mam_caseload_6_59 + sam_caseload_6_59,
+         diff = gam_caseload_6_59 - gam_from_parts) %>%
+  filter(!is.na(diff) & diff != 0)
+
+if (nrow(gam_check) > 0) {
+  message("⚠️ Found rows where GAM != MAM + SAM:")
+  gam_check %>%
+    dplyr::select(sheet, county, year, month,
+                  gam_caseload_6_59, mam_caseload_6_59, sam_caseload_6_59, diff) %>%
+    arrange(desc(abs(diff))) %>%
+    print(n = Inf)
+} else {
+  message("✅ All rows have GAM = MAM + SAM.")
+}
+
+
+```
+
+
+
+```{r, warning=FALSE}
+
+## check the structure of the data
+str(moh_mal)
+dim(moh_mal)
+# glimpse(moh_mal)
+# str(moh_mal)
+# sapply(moh_mal, class)
+# summary(moh_mal)
+
+```
+
+
+```{r, warning=FALSE}
+
+################################################################################
+# install.packages(c("flextable","officer"))  # once
+library(flextable)
+library(officer)
+
+moh_mal <- moh_mal %>%
+  mutate(
+    county_group = case_when(
+      str_detect(county, regex("^ASAL\\s*Total$", ignore_case = TRUE)) ~ "asal_total",
+      str_detect(county, regex("^Urban\\s*Total$", ignore_case = TRUE)) ~ "urban_total",
+      str_detect(county, regex("^Non-?ASAL\\s*Total$", ignore_case = TRUE)) ~ "non_asal_total",
+      str_detect(county, regex("^Grand\\s*Total$", ignore_case = TRUE)) ~ "grand_total",
+      TRUE ~ "county"
+    )
+  )
+
+mal_county <- moh_mal %>% filter(county_group == "county")
+
+
+################################################################################
+# Missingness by column (all data)
+miss_cols <- moh_mal %>%
+  summarise(across(everything(), ~mean(is.na(.))*100)) %>%
+  pivot_longer(everything(), names_to = "column", values_to = "pct_missing") %>%
+  arrange(desc(pct_missing))
+
+# Missingness by county for key numeric columns
+miss_by_county <- mal_county %>%
+  summarise(across(all_of(num_cols), ~mean(is.na(.))*100, .names="{.col}_pct_miss"),
+            .by = county) %>%
+  arrange(desc(gam_caseload_6_59_pct_miss))
+
+# Duplicate check (county+date should be unique for county rows)
+dups <- mal_county %>%
+  count(county, date) %>%
+  filter(n > 1)
+
+flextable(head(miss_cols, 20)) %>%
+  autofit() %>%
+  set_caption("Top columns by % missing")
+
+################################################################################
+# Overall summary for numeric caseload columns
+overall_summary <- mal_county %>%
+  summarise(across(all_of(num_cols),
+                   list(n = ~sum(!is.na(.)),
+                        mean = ~mean(., na.rm=TRUE),
+                        sd = ~sd(., na.rm=TRUE),
+                        p25 = ~quantile(., .25, na.rm=TRUE),
+                        median = ~median(., na.rm=TRUE),
+                        p75 = ~quantile(., .75, na.rm=TRUE),
+                        min = ~min(., na.rm=TRUE),
+                        max = ~max(., na.rm=TRUE)),
+                   .names = "{.col}__{.fn}"))
+
+# By county (useful for ranking)
+by_county_summary <- mal_county %>%
+  group_by(county) %>%
+  summarise(across(all_of(num_cols),
+                   list(n = ~sum(!is.na(.)),
+                        mean = ~mean(., na.rm=TRUE),
+                        median = ~median(., na.rm=TRUE)),
+                   .names = "{.col}__{.fn}")) %>%
+  ungroup() %>%
+  arrange(desc(gam_caseload_6_59__mean))
+
+################################################################################
+# Prepare the data frame we’ll pass to flextable
+by_county_df <- by_county_summary %>%
+  arrange(desc(gam_caseload_6_59__mean))
+
+# Get names of numeric columns explicitly
+num_cols_tbl <- by_county_df %>%
+  dplyr::select(where(is.numeric)) %>%
+  names()
+
+# Build the flextable
+by_county_tbl <- flextable(by_county_df) %>%
+  set_header_labels(
+    county = "County",
+    gam_caseload_6_59__n = "GAM N", gam_caseload_6_59__mean = "GAM Mean", gam_caseload_6_59__median = "GAM Median",
+    mam_caseload_6_59__n = "MAM N", mam_caseload_6_59__mean = "MAM Mean", mam_caseload_6_59__median = "MAM Median",
+    sam_caseload_6_59__n = "SAM N", sam_caseload_6_59__mean = "SAM Mean", sam_caseload_6_59__median = "SAM Median",
+    pregnant_breastfeeding_women_caseload__n = "PBW N",
+    pregnant_breastfeeding_women_caseload__mean = "PBW Mean",
+    pregnant_breastfeeding_women_caseload__median = "PBW Median"
+  ) %>%
+  colformat_num(j = num_cols_tbl, big.mark = ",", digits = 0) %>%   # << use the vector
+  theme_booktabs() %>%
+  autofit() %>%
+  set_caption("County-Level Summary (Ranked by mean GAM)")
+
+by_county_tbl
+
+```
+
+
+
+```{r, warning=FALSE}
+
+################################################################################
+overall_long <- overall_summary %>%
+  pivot_longer(everything(), names_to = "name", values_to = "value") %>%
+  tidyr::separate(name, into = c("metric","stat"), sep = "__") %>%
+  pivot_wider(names_from = stat, values_from = value) %>%
+  relocate(metric, n, mean, sd, p25, median, p75, min, max)
+
+overall_tbl <- flextable(overall_long) %>%
+  set_header_labels(metric = "Metric", n = "N", mean = "Mean", sd = "SD",
+                    p25 = "P25", median = "Median", p75 = "P75", min = "Min", max = "Max") %>%
+  colformat_num(j = c("mean","sd","p25","median","p75","min","max"),
+                big.mark = ",", digits = 1) %>%
+  theme_booktabs() %>%
+  autofit() %>%
+  set_caption("Overall Numeric Summary")
+
+overall_tbl
+
+################################################################################
+
+library(flextable)
+library(officer)
+library(tidyverse)
+
+# ===== 1) NATIONAL MONTHLY TOTALS - BEAUTIFUL VERSION =====
+
+# Calculate monthly totals and add year column
+nat_month <- mal_county %>%
+  group_by(date) %>%
+  summarise(across(all_of(num_cols), ~ sum(., na.rm = TRUE)), .groups = "drop") %>%
+  arrange(desc(date)) %>%  # Sort descending (most recent first)
+  mutate(
+    year = year(date),
+    month_label = format(date, "%Y-%m")
+  )
+
+# Create beautiful table with gradient highlighting
+nat_tbl <- nat_month %>%
+  dplyr::select(month_label, everything(), -date, -year) %>%
+  flextable() %>%
+  set_header_labels(
+    month_label = "Month",
+    gam_caseload_6_59 = "GAM (6–59m)",
+    mam_caseload_6_59 = "MAM (6–59m)",
+    sam_caseload_6_59 = "SAM (6–59m)",
+    pregnant_breastfeeding_women_caseload = "Preg/BF Women"
+  ) %>%
+  colformat_num(
+    j = c("gam_caseload_6_59","mam_caseload_6_59",
+          "sam_caseload_6_59","pregnant_breastfeeding_women_caseload"),
+    big.mark = ",", digits = 0
+  ) %>%
+  # Add color gradient for GAM column
+  bg(
+    j = "gam_caseload_6_59",
+    bg = scales::col_numeric(
+      palette = c("#FFF7BC", "#FD8D3C", "#BD0026"),
+      domain = range(nat_month$gam_caseload_6_59, na.rm = TRUE)
+    )(nat_month$gam_caseload_6_59),
+    part = "body"
+  ) %>%
+  # Add color gradient for MAM column
+  bg(
+    j = "mam_caseload_6_59",
+    bg = scales::col_numeric(
+      palette = c("#FFF7BC", "#FD8D3C", "#BD0026"),
+      domain = range(nat_month$mam_caseload_6_59, na.rm = TRUE)
+    )(nat_month$mam_caseload_6_59),
+    part = "body"
+  ) %>%
+  # Add color gradient for SAM column
+  bg(
+    j = "sam_caseload_6_59",
+    bg = scales::col_numeric(
+      palette = c("#FFF7BC", "#FD8D3C", "#BD0026"),
+      domain = range(nat_month$sam_caseload_6_59, na.rm = TRUE)
+    )(nat_month$sam_caseload_6_59),
+    part = "body"
+  ) %>%
+  # Style header
+  bg(bg = "#1e3a8a", part = "header") %>%
+  color(color = "white", part = "header") %>%
+  bold(part = "header") %>%
+  align(align = "center", part = "header") %>%
+  align(j = 2:5, align = "right", part = "body") %>%
+  # Add alternating row colors for readability - FIXED
+  bg(
+    i = seq(2, nrow(nat_month), by = 2),  # Use seq instead of formula
+    bg = "#F9F9F9",
+    part = "body"
+  ) %>%
+  fontsize(size = 10, part = "body") %>%
+  fontsize(size = 11, part = "header") %>%
+  border_outer(border = fp_border(color = "#1e3a8a", width = 2)) %>%
+  autofit() %>%
+  set_caption("National Monthly Caseload Totals")
+
+nat_tbl
+
+
+# ===== 2) OVERALL SUMMARY - BEAUTIFUL VERSION =====
+
+overall_tbl <- flextable::flextable(overall_long) %>%
+  flextable::set_header_labels(
+    metric = "Metric", n = "N", min = "Min", p25 = "P25",
+    mean = "Mean", median = "Median", p75 = "P75", max = "Max", sd = "SD"
+  ) %>%
+  flextable::colformat_num(
+    j = c("n","min","p25","mean","median","p75","max","sd"),
+    big.mark = ",", digits = 0
+  ) %>%
+  # Add gradient to mean column
+  flextable::bg(
+    j = "mean",
+    bg = scales::col_numeric(
+      palette = c("#E8F4F8", "#3B82F6", "#1e3a8a"),
+      domain = range(overall_long$mean, na.rm = TRUE)
+    )(overall_long$mean),
+    part = "body"
+  ) %>%
+  # Style header
+  flextable::bg(bg = "#1e3a8a", part = "header") %>%
+  flextable::color(color = "white", part = "header") %>%
+  flextable::bold(part = "header") %>%
+  flextable::align(part = "header", align = "center") %>%
+  flextable::align(j = 2:9, align = "right", part = "body") %>%
+  flextable::fontsize(size = 10, part = "all") %>%
+  flextable::border_outer(border = fp_border(color = "#1e3a8a", width = 2)) %>%
+  flextable::autofit() %>%
+  flextable::set_caption("Overall Numeric Summary (county–month observations)")
+
+overall_tbl
+
+# ===== 3) TOP 10 COUNTIES - BEAUTIFUL VERSION =====
+# Create top10 from scratch
+top10 <- by_county_df_clean %>%
+  dplyr::arrange(desc(`gam_caseload_6_59__mean`)) %>%
+  dplyr::slice_head(n = 10) %>%
+  dplyr::mutate(Rank = dplyr::row_number()) %>%
+  dplyr::select(
+    Rank,
+    County = county,
+    `GAM Mean` = `gam_caseload_6_59__mean`,
+    `GAM Median` = `gam_caseload_6_59__median`,
+    `GAM Min` = `gam_caseload_6_59__min`,
+    `GAM Max` = `gam_caseload_6_59__max`,
+    `Obs (N)` = `gam_caseload_6_59__n`
+  ) %>%
+  dplyr::mutate(dplyr::across(where(is.numeric), ~ round(., 0))) %>%
+  as.data.frame()
+
+# ==========
+top10_beautiful <- top10 %>%
+  flextable() %>%
+  # Add gradient to GAM Mean column
+  bg(
+    j = "GAM Mean",
+    bg = scales::col_numeric(
+      palette = c("#FFEDCC", "#FFA500", "#DC2626"),
+      domain = range(top10$`GAM Mean`)
+    )(top10$`GAM Mean`),
+    part = "body"
+  ) %>%
+  # Highlight top 3
+  bg(
+    i = 1:3,
+    bg = "#FFE6E6",
+    part = "body"
+  ) %>%
+  # Format numbers
+  colformat_num(
+    j = c("GAM Mean","GAM Median","GAM Min","GAM Max","Obs (N)"),
+    big.mark = ",", digits = 0
+  ) %>%
+  # Style header
+  bg(bg = "#DC2626", part = "header") %>%
+  color(color = "white", part = "header") %>%
+  bold(part = "header") %>%
+  align(align = "center", part = "header") %>%
+  align(j = 3:7, align = "right", part = "body") %>%
+  align(j = 1, align = "center", part = "body") %>%
+  # Bold rank column
+  bold(j = "Rank") %>%
+  # Style rank column
+  bg(j = "Rank", bg = "#FEE2E2", part = "body") %>%
+  # Borders
+  border_outer(border = fp_border(color = "#DC2626", width = 2)) %>%
+  border_inner_h(border = fp_border(color = "#E5E7EB", width = 1)) %>%
+  # Font sizes
+  fontsize(size = 10, part = "body") %>%
+  fontsize(size = 11, part = "header") %>%
+  # Width adjustments
+  width(j = "Rank", width = 0.5) %>%
+  width(j = "County", width = 1.5) %>%
+  autofit() %>%
+  set_caption("Top 10 Counties by Mean GAM (Highest Burden)")
+
+top10_beautiful
+
+# ===== 4) BOTTOM 10 COUNTIES - BEAUTIFUL VERSION =====
+
+bottom10_beautiful <- bottom10 %>%
+  flextable() %>%
+  # Add gradient to GAM Mean column (lighter colors for lower values)
+  bg(
+    j = "GAM Mean",
+    bg = scales::col_numeric(
+      palette = c("#E8F9E8", "#A7F3D0", "#6EE7B7"),
+      domain = range(bottom10$`GAM Mean`)
+    )(bottom10$`GAM Mean`),
+    part = "body"
+  ) %>%
+  # Highlight bottom 3 (lowest burden)
+  bg(
+    i = 8:10,
+    bg = "#E8F9E8",
+    part = "body"
+  ) %>%
+  # Format numbers
+  colformat_num(
+    j = c("GAM Mean","GAM Median","GAM Min","GAM Max","Obs (N)"),
+    big.mark = ",", digits = 0
+  ) %>%
+  # Style header
+  bg(bg = "#059669", part = "header") %>%
+  color(color = "white", part = "header") %>%
+  bold(part = "header") %>%
+  align(align = "center", part = "header") %>%
+  align(j = 3:7, align = "right", part = "body") %>%
+  align(j = 1, align = "center", part = "body") %>%
+  # Bold rank column
+  bold(j = "Rank") %>%
+  # Style rank column
+  bg(j = "Rank", bg = "#D1FAE5", part = "body") %>%
+  # Borders
+  border_outer(border = fp_border(color = "#059669", width = 2)) %>%
+  border_inner_h(border = fp_border(color = "#E5E7EB", width = 1)) %>%
+  # Font sizes
+  fontsize(size = 10, part = "body") %>%
+  fontsize(size = 11, part = "header") %>%
+  # Width adjustments
+  width(j = "Rank", width = 0.5) %>%
+  width(j = "County", width = 1.5) %>%
+  autofit() %>%
+  set_caption("Bottom 10 Counties by Mean GAM (Lowest Burden)")
+
+bottom10_beautiful
+
+# ===== 5) COUNTY SUMMARY TABLE - ENHANCED =====
+
+ft_county_enhanced <- ft_county_all %>%
+  # Highlight aggregate rows
+  bg(
+    i = which(by_county_df_all$county %in% totals_order),
+    bg = "#FFF4E6",
+    part = "body"
+  ) %>%
+  # Bold aggregate rows
+  bold(
+    i = which(by_county_df_all$county %in% totals_order),
+    part = "body"
+  ) %>%
+  # Add color to Grand Total row
+  bg(
+    i = which(by_county_df_all$county == "Grand Total"),
+    bg = "#FFE6E6",
+    part = "body"
+  ) %>%
+  # Enhanced header
+  bg(bg = "#1e3a8a", part = "header") %>%
+  color(color = "white", part = "header")
+
+ft_county_enhanced
+```
+
+
+## Distribution of caseloads (GAM, SAM, MAM, PBW).
+
+```{r,echo = TRUE, warning=FALSE}
+
+library(ggpubr)
+library(scales)  # for comma labels
+
+
+# Exclude totals
+agg_names <- c("ASAL", "Urban", "Non-ASAL", "Grand Total")
+
+mal_county_clean <- mal_county %>%
+  filter(!county %in% agg_names)
+
+
+p1<-ggplot(mal_county_clean, aes(x = gam_caseload_6_59)) +
+  geom_histogram(bins = 30, fill = "skyblue", color = "black") +
+  labs(title = "Distribution of GAM Caseloads (6–59m)",
+       x = "GAM Caseload", y = "Count")+
+  scale_x_log10(labels = comma) +
+  # mean line
+  geom_vline(
+    xintercept = mean(mal_county_clean$gam_caseload_6_59, na.rm = TRUE),
+    color = "red", linetype = "dashed", size = 1
+  ) +
+  geom_text(
+    aes(
+      x = mean(mal_county_clean$gam_caseload_6_59, na.rm = TRUE),
+      y = 40, label = "Mean"
+    ),
+    color = "red", angle = 90, vjust = -0.5, hjust = 1
+  ) +
+  # median line
+  geom_vline(
+    xintercept = median(mal_county_clean$gam_caseload_6_59, na.rm = TRUE),
+    color = "blue", linetype = "dashed", size = 1
+  ) +
+  geom_text(
+    aes(
+      x = median(mal_county_clean$gam_caseload_6_59, na.rm = TRUE),
+      y = 40, label = "Median"
+    ),
+    color = "blue", angle = 90, vjust = -0.5, hjust = -0.5
+  ) +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+
+
+
+p2<-ggplot(mal_county_clean, aes(x = sam_caseload_6_59))+
+  geom_histogram(bins = 30, fill = "skyblue", color = "black")+
+  labs(title = "Distribution of SAM Caseloads (6-59m)",
+       x = "SAM Caseload", y = "Count")+
+  scale_x_log10(labels = comma) +
+  # mean line
+  geom_vline(
+    xintercept = mean(mal_county_clean$sam_caseload_6_59, na.rm = TRUE),
+    color = "red", linetype = "dashed", size = 1
+  ) +
+  geom_text(
+    aes(
+      x = mean(mal_county_clean$sam_caseload_6_59, na.rm = TRUE),
+      y = 40, label = "Mean"
+    ),
+    color = "red", angle = 90, vjust = -0.5, hjust = 1
+  ) +
+  # median line
+  geom_vline(
+    xintercept = median(mal_county_clean$sam_caseload_6_59, na.rm = TRUE),
+    color = "blue", linetype = "dashed", size = 1
+  ) +
+  geom_text(
+    aes(
+      x = median(mal_county_clean$sam_caseload_6_59, na.rm = TRUE),
+      y = 40, label = "Median"
+    ),
+    color = "blue", angle = 90, vjust = -0.5, hjust = -0.5
+  ) +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+
+
+
+p3<-ggplot(mal_county_clean, aes(x = mam_caseload_6_59))+
+  geom_histogram(bins = 30, fill = "skyblue", color = "black")+
+  labs(title = "Distribution of MAM Caseloads (6-59m)",
+       x = "MAM Caseload", y = "Count")+
+  scale_x_log10(labels = comma) +
+  # mean line
+  geom_vline(
+    xintercept = mean(mal_county_clean$mam_caseload_6_59, na.rm = TRUE),
+    color = "red", linetype = "dashed", size = 1
+  ) +
+  geom_text(
+    aes(
+      x = mean(mal_county_clean$mam_caseload_6_59, na.rm = TRUE),
+      y = 30, label = "Mean"
+    ),
+    color = "red", angle = 90, vjust = -0.5, hjust = 1
+  ) +
+  # median line
+  geom_vline(
+    xintercept = median(mal_county_clean$mam_caseload_6_59, na.rm = TRUE),
+    color = "blue", linetype = "dashed", size = 1
+  ) +
+  geom_text(
+    aes(
+      x = median(mal_county_clean$mam_caseload_6_59, na.rm = TRUE),
+      y = 30, label = "Median"
+    ),
+    color = "blue", angle = 90, vjust = -0.5, hjust = -0.5
+  ) +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+
+
+p4<-ggplot(mal_county_clean, aes(x = pregnant_breastfeeding_women_caseload)) +
+  geom_histogram(bins = 20, fill = "skyblue", color = "black") +
+  scale_x_log10(labels = comma) +   # log-transform the x-axis
+  labs(
+    title = "Distribution of PBW Caseloads (6–59m, log scale)",
+    x = "PBW Caseload (log10 scale)",
+    y = "Count"
+  ) +
+  # mean line
+  geom_vline(
+    xintercept = mean(mal_county_clean$pregnant_breastfeeding_women_caseload, na.rm = TRUE),
+    color = "red", linetype = "dashed", size = 1
+  ) +
+  geom_text(
+    aes(
+      x = mean(mal_county_clean$pregnant_breastfeeding_women_caseload, na.rm = TRUE),
+      y = 30, label = "Mean"
+    ),
+    color = "red", angle = 90, vjust = -0.5, hjust = 1
+  ) +
+  # median line
+  geom_vline(
+    xintercept = median(mal_county_clean$pregnant_breastfeeding_women_caseload, na.rm = TRUE),
+    color = "blue", linetype = "dashed", size = 1
+  ) +
+  geom_text(
+    aes(
+      x = median(mal_county_clean$pregnant_breastfeeding_women_caseload, na.rm = TRUE),
+      y = 30, label = "Median"
+    ),
+    color = "blue", angle = 90, vjust = -0.5, hjust = -0.5
+  ) +
+  theme_classic(base_size = 13) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+
+library(cowplot)
+
+combine_plot <- plot_grid(
+  p1, p2,
+  p3, p4,
+  labels = c("A", "B", "C", "D"),
+  ncol = 2, nrow = 2,
+  label_size = 14,
+  align = "hv"
+)
+print(combine_plot)
+
+ggsave(
+  filename = "Outputs/distribution_maln.png",
+  plot = combine_plot,
+  width = 10,
+  height = 8,
+  dpi = 300,
+  bg = "white"
+)
+
+```
+
+
+
+
+
+```{r, warning=FALSE}
+
+# Drop aggregates
+agg_names <- c("ASAL", "Urban", "Non-ASAL", "Grand Total")
+df <- mal_county %>% filter(!county %in% agg_names)
+
+
+# Order counties by *median* GAM (you can switch to mean)
+df <- df %>%
+  group_by(county) %>%
+  mutate(gam_med = median(gam_caseload_6_59, na.rm = TRUE)) %>%
+  ungroup() %>%
+  mutate(county = fct_reorder(county, gam_med))
+
+
+# log scale, no outlier dots (we’ll add a light jitter),
+#    show the mean as a point, clean theme
+p <- ggplot(df, aes(y = county, x = gam_caseload_6_59)) +
+  geom_boxplot(fill = "#A9E190", outlier.shape = NA, width = 0.6) +
+  geom_jitter(height = 0.15, width = 0, alpha = 0.25, size = 1.4) +
+  stat_summary(fun = mean, geom = "point", shape = 21, size = 2.8,
+               fill = "white", color = "black") +
+  scale_x_log10(labels = comma) +
+  labs(
+    title = "GAM Caseloads by County",
+    x = "GAM Caseload (log10 scale)",
+    y = "County",
+    caption = "Dots = individual observations; white dot on each box = mean"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.caption = element_text(hjust = 0.5, face = "italic", size = 10)
+  )
+p
+ggsave(
+  filename = "Outputs/gam_by_county.png",
+  plot = p,
+  width = 16,
+  height = 12,
+  dpi = 300,
+  bg = "white"
+)
+
+```
+
+
+
+```{r, warning=FALSE}
+
+# Drop aggregates
+agg_names <- c("ASAL", "Urban", "Non-ASAL", "Grand Total")
+df <- mal_county %>% filter(!county %in% agg_names)
+
+
+# Helper: make pretty labels from variable names
+pretty_label <- function(varname) {
+  case_when(
+    varname == "gam_caseload_6_59" ~ "GAM Caseload (6–59m)",
+    varname == "mam_caseload_6_59" ~ "MAM Caseload (6–59m)",
+    varname == "sam_caseload_6_59" ~ "SAM Caseload (6–59m)",
+    varname == "pregnant_breastfeeding_women_caseload" ~ "PBW Caseload",
+    TRUE ~ str_replace_all(varname, "_", " ")  # fallback
+  )
+}
+
+# Function to create county-level boxplot with outliers + mean marker
+plot_caseload_box <- function(df, caseload_col, title = NULL){
+  caseload_sym <- rlang::ensym(caseload_col)
+  varname <- rlang::as_label(caseload_sym)
+  
+  # Reorder counties by median of selected caseload
+  df <- df %>%
+    group_by(county) %>%
+    mutate(med_val = median(!!caseload_sym, na.rm = TRUE)) %>%
+    ungroup() %>%
+    mutate(county = fct_reorder(county, med_val))
+  
+  # Default title if not supplied
+  if (is.null(title)) {
+    title <- paste(pretty_label(varname), "by County")
+  }
+  
+  ggplot(df, aes(y = county, x = !!caseload_sym)) +
+    geom_boxplot(fill = "#A9E190", width = 0.6) +
+    stat_summary(fun = mean, geom = "point", shape = 21, size = 2.8,
+                 fill = "white", color = "black") +
+    scale_x_log10(labels = comma) +
+    labs(
+      title = title,
+      x = paste(pretty_label(varname), "(log10 scale)"),
+      y = "County",
+      caption = "Black dots = outliers; white dot inside box = mean"
+    ) +
+    theme_bw(base_size = 12) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(hjust = 0.5, face = "bold"),
+      plot.caption = element_text(size = 9, hjust = 0.5)
+    )
+}
+
+
+# GAM boxplot
+p1<-plot_caseload_box(mal_county_clean, gam_caseload_6_59)
+
+# SAM boxplot
+p2<-plot_caseload_box(mal_county_clean, mam_caseload_6_59)
+
+# MAM boxplot
+p3<-plot_caseload_box(mal_county_clean, sam_caseload_6_59)
+
+# PBW boxplot
+p4<-plot_caseload_box(mal_county_clean, pregnant_breastfeeding_women_caseload)
+
+
+# # Arrange plots
+# box_plots <- ggarrange(
+#   p1, p2, 
+#   p3, p4,
+#   ncol = 2, nrow = 3,
+#   labels = "AUTO"
+# )
+# 
+# print(box_plots)
+
+p2
+p3
+p4
+
+ggsave(
+  filename = "Outputs/sam_by_county.png",
+  plot = p2,
+  width = 16,
+  height = 12,
+  dpi = 300,
+  bg = "white"
+)
+
+ggsave(
+  filename = "Outputs/mam_by_county.png",
+  plot = p3,
+  width = 16,
+  height = 12,
+  dpi = 300,
+  bg = "white"
+)
+
+ggsave(
+  filename = "Outputs/plw_by_county.png",
+  plot = p4,
+  width = 16,
+  height = 12,
+  dpi = 300,
+  bg = "white"
+)
+
+
+
+```
+
+```{r, warning=FALSE}
+library(reshape2)
+
+mal_heat <- mal_county_clean %>%
+  group_by(county, year) %>%
+  summarise(gam_total = sum(gam_caseload_6_59, na.rm = TRUE), .groups = "drop") %>%
+  group_by(county) %>%
+  mutate(gam_mean = mean(gam_total, na.rm = TRUE)) %>%
+  ungroup() %>%
+  mutate(county = fct_reorder(county, gam_mean))
+
+ggplot(mal_heat, aes(x = year, y = county, fill = gam_total)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient(
+    low = "gold1", high = "red1",
+    labels = comma,
+    name = "GAM Caseload"
+  ) +
+  scale_x_continuous(
+    breaks = 2015:2025,     # show every year 2015–2025
+    labels = as.character(2015:2025)
+  ) +
+  labs(
+    title = "GAM Caseload Heatmap by County-Year",
+    x = "Year", y = "County"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    panel.grid = element_blank()
+  )
+
+
+
+```
+
+
+```{r, warning=FALSE}
+
+
+# ---- deps ----
+library(rlang)
+
+
+# Pretty labels
+pretty_label <- function(varname) {
+  dplyr::case_when(
+    varname == "gam_caseload_6_59" ~ "GAM Caseload (6–59m)",
+    varname == "mam_caseload_6_59" ~ "MAM Caseload (6–59m)",
+    varname == "sam_caseload_6_59" ~ "SAM Caseload (6–59m)",
+    varname == "pregnant_breastfeeding_women_caseload" ~ "PBW Caseload",
+    TRUE ~ str_replace_all(varname, "_", " ")
+  )
+}
+
+# ========= Yearly heatmap (always order by mean) =========
+plot_caseload_heatmap_yearly <- function(
+  df, value_col,
+  start_year = 2015, end_year = 2025,
+  low = "gold1", high = "red1"
+){
+  val_sym <- ensym(value_col)
+  varname <- as_label(val_sym)
+  val_lab <- pretty_label(varname)
+
+  mal_heat <- df %>%
+    group_by(county, year) %>%
+    summarise(val_total = sum(!!val_sym, na.rm = TRUE), .groups = "drop") %>%
+    group_by(county) %>%
+    mutate(val_mean = mean(val_total, na.rm = TRUE)) %>%
+    ungroup() %>%
+    mutate(county = fct_reorder(county, val_mean))
+
+  ggplot(mal_heat, aes(x = year, y = county, fill = val_total)) +
+    geom_tile(color = "white") +
+    scale_fill_gradient(low = low, high = high, labels = comma, name = val_lab) +
+    scale_x_continuous(
+      breaks = start_year:end_year,
+      labels = as.character(start_year:end_year),
+      expand = c(0, 0)
+    ) +
+    labs(
+      title = paste(val_lab, "Heatmap by County–Year"),
+      x = "Year", y = "County"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1),
+      plot.title  = element_text(hjust = 0.5, face = "bold"),
+      panel.grid  = element_blank()
+    )
+}
+
+
+# GAM
+plot_caseload_heatmap_yearly(mal_county_clean, gam_caseload_6_59)
+
+# MAM
+plot_caseload_heatmap_yearly(mal_county_clean, mam_caseload_6_59)
+
+# SAM
+plot_caseload_heatmap_yearly(mal_county_clean, sam_caseload_6_59)
+
+# PBW
+plot_caseload_heatmap_yearly(mal_county_clean, pregnant_breastfeeding_women_caseload)
+
+```
+
+
+
+
+
+```{r, warning=FALSE}
+
+
+# Data
+mal_national <- mal_county_clean %>%
+  group_by(date) %>%
+  summarise(
+    gam = sum(gam_caseload_6_59, na.rm = TRUE),
+    sam = sum(sam_caseload_6_59, na.rm = TRUE),
+    mam = sum(mam_caseload_6_59, na.rm = TRUE),
+    pbw = sum(pregnant_breastfeeding_women_caseload, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(c(gam, sam, mam, pbw), names_to = "indicator", values_to = "cases") %>%
+  mutate(
+    indicator = recode(indicator,
+      gam = "GAM (6–59m)",
+      sam = "SAM (6–59m)",
+      mam = "MAM (6–59m)",
+      pbw = "PBW"
+    ),
+    indicator = factor(indicator, levels = c("GAM (6–59m)", "SAM (6–59m)", "MAM (6–59m)", "PBW")),
+    cases = as.numeric(cases),
+    tooltip_text = paste0(
+      "Date: <b>", format(date, "%b %Y"), "</b><br>",
+      "Indicator: <b>", indicator, "</b><br>",
+      "Cases: <b>", scales::comma(round(cases, 0)), "</b>"
+    )
+  ) %>%
+  arrange(indicator, date)
+
+line_cols <- c(
+  "GAM (6–59m)" = "steelblue",
+  "SAM (6–59m)" = "red",
+  "MAM (6–59m)" = "orange",
+  "PBW"         = "black"
+)
+
+p <- ggplot(mal_national, aes(x = date, y = cases, color = indicator, group = indicator)) +
+  geom_line(linewidth = 1, na.rm = TRUE) +
+  # invisible points carry tooltips; keeps traces from disappearing
+  geom_point(aes(text = tooltip_text), size = 0.001, alpha = 0, na.rm = TRUE) +
+  geom_point(size = 1.8, aposition = position_dodge(width = 0.5), na.rm = TRUE) +
+  scale_color_manual(values = line_cols) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "National Malnutrition Caseload Trends (Monthly Totals)",
+    subtitle = "Children 6–59m (GAM, SAM, MAM) and Pregnant/Breastfeeding Women",
+    x = "Date", y = "Number of Cases", color = "Indicator"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 15),
+    plot.subtitle = element_text(hjust = 0.5, size = 11, color = "gray30"),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+ggplotly(p, tooltip = "text")%>%
+  layout(
+    hovermode = "x unified",
+    hoverdistance = 50)
+
+
+
+```
+
+
+```{r, warning=FALSE}
+
+
+
+```
+
+
+
+```{r}
+library(rlang)
+
+pretty_label <- function(x) dplyr::case_when(
+  x == "mam_caseload_6_59" ~ "MAM (6–59m)",
+  x == "sam_caseload_6_59" ~ "SAM (6–59m)",
+  x == "pregnant_breastfeeding_women_caseload" ~ "PBW",
+  TRUE ~ str_replace_all(x, "_", " ")
+)
+
+plot_mal_lines_interactive <- function(
+  df,
+  year,
+  indicators = c("sam_caseload_6_59",
+                 "mam_caseload_6_59",
+                 "pregnant_breastfeeding_women_caseload"),
+  drop_aggregates = TRUE
+){
+  # filter chosen year
+  d <- df %>% filter(year == {{ year }})
+
+  # drop aggregates if asked
+  if (drop_aggregates) {
+    agg_names <- c("ASAL", "Urban", "Non-ASAL", "Grand Total")
+    d <- d %>% filter(!county %in% agg_names)
+  }
+
+  # long format
+  d_long <- d %>%
+    pivot_longer(all_of(indicators), names_to = "indicator", values_to = "value") %>%
+    mutate(indicator_readable = pretty_label(indicator))
+
+  # counties in pure alphabetical order
+  d_long <- d_long %>% mutate(county = factor(county, levels = sort(unique(county))))
+
+  # fixed colors: SAM=red, MAM=orange, PBW=black
+  fixed_cols <- c(
+    "SAM (6–59m)" = "red",
+    "MAM (6–59m)" = "orange",
+    "PBW"         = "black"
+  )
+
+  p <- ggplot(
+    d_long,
+    aes(
+      x = county, y = value,
+      group = indicator_readable, color = indicator_readable,
+      text = paste0(
+        "County: <b>", county, "</b><br>",
+        "Indicator: <b>", indicator_readable, "</b><br>",
+        "Value: <b>", scales::comma(round(value, 0)), "</b>"
+      )
+    )
+  ) +
+    geom_line(position = position_dodge(width = 0.5), size = 0.9, na.rm = TRUE) +
+    geom_point(size = 1.8, position = position_dodge(width = 0.5), na.rm = TRUE) +
+    scale_color_manual(values = fixed_cols, breaks = names(fixed_cols)) +
+    scale_y_continuous(labels = comma) +
+    labs(
+      title = paste("SAM / MAM / PBW by County —", year),
+      x = "County", y = "Number of Cases", color = "Indicator"
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+      axis.text.x = element_text(angle = 60, hjust = 1, vjust = 1, size = 9),
+      plot.title  = element_text(face = "bold", hjust = 0.5)
+    )
+
+  # interactive (tooltip only on hovered point — default hovermode = 'closest')
+  ggplotly(p, tooltip = "text")
+}
+
+
+# 2020 — SAM, MAM, PBW only
+plot_mal_lines_interactive(mal_county_clean, year = 2015)
+plot_mal_lines_interactive(mal_county_clean, year = 2016)
+plot_mal_lines_interactive(mal_county_clean, year = 2017)
+plot_mal_lines_interactive(mal_county_clean, year = 2018)
+plot_mal_lines_interactive(mal_county_clean, year = 2019)
+plot_mal_lines_interactive(mal_county_clean, year = 2020)
+plot_mal_lines_interactive(mal_county_clean, year = 2021)
+plot_mal_lines_interactive(mal_county_clean, year = 2022)
+plot_mal_lines_interactive(mal_county_clean, year = 2023)
+plot_mal_lines_interactive(mal_county_clean, year = 2024)
+plot_mal_lines_interactive(mal_county_clean, year = 2025)
+
+
+```
+
+
+```{r, warning=FALSE}
+# Static version of the plotting function (publication-ready)
+plot_mal_lines_static <- function(
+  df,
+  year,
+  indicators = c("sam_caseload_6_59",
+                 "mam_caseload_6_59",
+                 "pregnant_breastfeeding_women_caseload"),
+  drop_aggregates = TRUE,
+  show_legend = TRUE,
+  title_size = 11,
+  axis_text_size = 8
+){
+  # filter chosen year
+  d <- df %>% filter(year == {{ year }})
+
+  # drop aggregates if asked
+  if (drop_aggregates) {
+    agg_names <- c("ASAL", "Urban", "Non-ASAL", "Grand Total")
+    d <- d %>% filter(!county %in% agg_names)
+  }
+
+  # long format
+  d_long <- d %>%
+    pivot_longer(all_of(indicators), names_to = "indicator", values_to = "value") %>%
+    mutate(indicator_readable = pretty_label(indicator))
+
+  # counties in pure alphabetical order
+  d_long <- d_long %>% mutate(county = factor(county, levels = sort(unique(county))))
+
+  # fixed colors: SAM=red, MAM=orange, PBW=black
+  fixed_cols <- c(
+    "SAM (6–59m)" = "red",
+    "MAM (6–59m)" = "orange",
+    "PBW"         = "black"
+  )
+
+  p <- ggplot(
+    d_long,
+    aes(
+      x = county, y = value,
+      group = indicator_readable, color = indicator_readable
+    )
+  ) +
+    geom_line(position = position_dodge(width = 0.5), size = 0.7, na.rm = TRUE) +
+    geom_point(size = 1.2, position = position_dodge(width = 0.5), na.rm = TRUE) +
+    scale_color_manual(values = fixed_cols, breaks = names(fixed_cols)) +
+    scale_y_continuous(labels = comma) +
+    labs(
+      title = year,  # Just show year as title
+      x = NULL,
+      y = "Cases",
+      color = "Indicator"
+    ) +
+    theme_classic(base_size = 10) +
+    theme(
+      axis.text.x = element_text(angle = 60, hjust = 1, vjust = 1, size = axis_text_size),
+      axis.text.y = element_text(size = axis_text_size),
+      plot.title  = element_text(face = "bold", hjust = 0.5, size = title_size),
+      legend.position = if(show_legend) "bottom" else "none",
+      legend.title = element_text(size = 9, face = "bold"),
+      legend.text = element_text(size = 8),
+      panel.grid.major.y = element_line(color = "grey90", size = 0.3),
+      plot.margin = margin(5, 5, 5, 5)
+    )
+
+  return(p)
+}
+
+# Generate all plots (2015-2025) WITH LEGEND
+years <- 2015:2025
+
+plots_list <- map(years, ~plot_mal_lines_static(
+  mal_county_clean, 
+  year = .x, 
+  show_legend = TRUE  # Changed to TRUE so patchwork can collect legends
+))
+
+# ===== PATCH 1: 2015-2020 (6 years) WITH LEGEND =====
+patch1 <- wrap_plots(
+  plots_list[1:6],  # 2015-2020
+  ncol = 3, 
+  nrow = 2
+) +
+  plot_layout(guides = "collect") +  # This collects all legends into one
+  plot_annotation(
+    title = "Malnutrition Indicators by County (2015-2020)",
+    subtitle = "SAM: Severe Acute Malnutrition | MAM: Moderate Acute Malnutrition | PBW: Pregnant/Breastfeeding Women",
+    caption = "Data: Ministry of Health Kenya",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
+      plot.subtitle = element_text(size = 11, hjust = 0.5, color = "grey40"),
+      plot.caption = element_text(size = 9, hjust = 1, color = "grey60")
+    )
+  ) &
+  theme(legend.position = "bottom")  # Ensure legend is at bottom
+
+# Display
+patch1
+
+# Save patch 1
+ggsave(
+  "Outputs/malnutrition_by_county_2015_2020.png",
+  plot = patch1,
+  width = 16,
+  height = 11,  # Increased height to accommodate legend
+  dpi = 300,
+  bg = "white"
+)
+
+# ===== PATCH 2: 2021-2025 (5 years) WITH LEGEND =====
+patch2 <- wrap_plots(
+  plots_list[7:11],  # 2021-2025
+  ncol = 3,
+  nrow = 2
+) +
+  plot_layout(guides = "collect") +  # Collect legends
+  plot_annotation(
+    title = "Malnutrition Indicators by County (2021-2025)",
+    subtitle = "SAM: Severe Acute Malnutrition | MAM: Moderate Acute Malnutrition | PBW: Pregnant/Breastfeeding Women",
+    caption = "Data: Ministry of Health Kenya",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
+      plot.subtitle = element_text(size = 11, hjust = 0.5, color = "grey40"),
+      plot.caption = element_text(size = 9, hjust = 1, color = "grey60")
+    )
+  ) &
+  theme(legend.position = "bottom")
+
+# Display
+patch2
+
+# Save patch 2
+ggsave(
+  "Outputs/malnutrition_by_county_2021_2025.png",
+  plot = patch2,
+  width = 16,
+  height = 11,  # Increased height
+  dpi = 300,
+  bg = "white"
+)
+
+# ===== ALTERNATIVE: All years in one large figure (4x3 grid) WITH LEGEND =====
+all_years_plot <- wrap_plots(
+  plots_list,
+  ncol = 4,
+  nrow = 3
+) +
+  plot_layout(guides = "collect") +
+  plot_annotation(
+    title = "Malnutrition Trends by County Across Years (2015-2025)",
+    subtitle = "Red: SAM (Severe) | Orange: MAM (Moderate) | Black: Pregnant/Breastfeeding Women",
+    caption = "Data: Ministry of Health Kenya | Each panel shows one year",
+    theme = theme(
+      plot.title = element_text(size = 18, face = "bold", hjust = 0.5),
+      plot.subtitle = element_text(size = 12, hjust = 0.5, color = "grey40"),
+      plot.caption = element_text(size = 10, hjust = 1, color = "grey60")
+    )
+  ) &
+  theme(legend.position = "bottom")
+
+# Display
+all_years_plot
+
+# Save all years (large figure)
+ggsave(
+  "Outputs/malnutrition_by_county_all_years.png",
+  plot = all_years_plot,
+  width = 20,
+  height = 16,  # Increased height for legend
+  dpi = 300,
+  bg = "white"
+)
+
+```
+
+
+
+```{r, warning=FALSE}
+
+
+library(grid)     # for unit()
+
+# pretty labels
+pretty_label <- function(x) dplyr::case_when(
+  x == "mam_caseload_6_59" ~ "MAM (6–59m)",
+  x == "sam_caseload_6_59" ~ "SAM (6–59m)",
+  x == "pregnant_breastfeeding_women_caseload" ~ "PBW",
+  TRUE ~ str_replace_all(x, "_", " ")
+)
+
+# ========= Time-series by county (faceted), indicators colored =========
+plot_mal_trends_interactive_time <- function(
+  df,
+  indicators = c("sam_caseload_6_59",
+                 "mam_caseload_6_59",
+                 "pregnant_breastfeeding_women_caseload"),
+  counties       = NULL,   # character vector of county names to include
+  top_n          = 10,     # used if counties = NULL
+  start_year     = NULL,   # e.g., 2015
+  end_year       = NULL,   # e.g., 2025
+  facet_ncol     = 4,      # panels per row
+  drop_aggregates= TRUE,
+  show_y_ticks   = FALSE   # FALSE -> equal visual widths in Plotly
+){
+  # sanity
+  if (!"date" %in% names(df)) {
+    stop("This function needs a monthly 'date' column (YYYY-MM-01).")
+  }
+  if (!"gam_caseload_6_59" %in% names(df)) {
+    stop("Column 'gam_caseload_6_59' is required to rank top_n counties by GAM.")
+  }
+
+  # 1) filter aggregates
+  d <- df
+  if (drop_aggregates) {
+    agg_names <- c("ASAL","ASAL Total","Urban","Urban Total","Non-ASAL","Non-ASAL Total","Grand Total")
+    d <- d %>% filter(!county %in% agg_names)
+  }
+
+  # 2) optional year filter
+  if (!is.null(start_year)) d <- d %>% filter(year >= start_year)
+  if (!is.null(end_year))   d <- d %>% filter(year <= end_year)
+
+  # 3) choose counties
+  if (!is.null(counties)) {
+    d <- d %>% filter(county %in% counties)
+  } else {
+    # rank by GAM totals over the (possibly filtered) window
+    top_cty <- d %>%
+      group_by(county) %>%
+      summarise(gam_tot = sum(gam_caseload_6_59, na.rm = TRUE), .groups = "drop") %>%
+      arrange(desc(gam_tot)) %>%
+      slice_head(n = top_n) %>%
+      pull(county)
+    d <- d %>% filter(county %in% top_cty)
+  }
+
+  # 4) order facet levels by GAM total (desc)
+  gam_order <- d %>%
+    group_by(county) %>%
+    summarise(gam_tot = sum(gam_caseload_6_59, na.rm = TRUE), .groups = "drop") %>%
+    arrange(desc(gam_tot)) %>%
+    pull(county)
+
+  # 5) long format for plotted indicators (SAM/MAM/PBW)
+  d_long <- d %>%
+    pivot_longer(all_of(indicators), names_to = "indicator", values_to = "value") %>%
+    mutate(indicator_readable = pretty_label(indicator),
+           county = factor(county, levels = gam_order)) %>%
+    group_by(county, date, indicator_readable) %>%
+    summarise(value = sum(value, na.rm = TRUE), .groups = "drop")
+
+  # 6) fixed colors
+  fixed_cols <- c(
+    "SAM (6–59m)" = "red",
+    "MAM (6–59m)" = "orange",
+    "PBW"         = "black"
+  )
+  fixed_cols <- fixed_cols[names(fixed_cols) %in% unique(d_long$indicator_readable)]
+
+  # 7) plot (tight facet spacing; optional y tick removal for equal widths in Plotly)
+  p <- ggplot(
+    d_long,
+    aes(
+      x = date, y = value,
+      group = indicator_readable, color = indicator_readable,
+      text = paste0(
+        "County: <b>", county, "</b><br>",
+        "Date: <b>", format(date, "%b %Y"), "</b><br>",
+        "Indicator: <b>", indicator_readable, "</b><br>",
+        "Value: <b>", scales::comma(round(value, 0)), "</b>"
+      )
+    )
+  ) +
+    geom_line(size = 0.8, na.rm = TRUE) +
+    geom_point(size = 1.3, na.rm = TRUE) +
+    scale_color_manual(values = fixed_cols) +
+    scale_y_continuous(labels = comma) +
+    scale_x_date(date_breaks = "6 months", date_labels = "%b %Y", expand = c(0.01, 0.01)) +
+    labs(
+      title = "SAM / MAM / PBW Trends by County (Monthly)",
+      x = "Month", y = "Number of Cases", color = "Indicator"
+    ) +
+    facet_wrap(~ county, scales = "free_y", ncol = facet_ncol) +
+    theme_classic(base_size = 11) +
+    theme(
+      axis.text.x   = element_text(angle = 45, hjust = 1, vjust = 1, size = 8),
+      axis.text.y   = element_text(size = 7),          # smaller y-tick text
+      axis.title.x  = element_text(margin = margin(t = 6)),
+      axis.title.y  = element_text(margin = margin(r = 6)),
+      strip.text    = element_text(face = "bold", size = 9),
+      plot.title    = element_text(face = "bold", hjust = 0.5),
+      legend.title  = element_blank(),
+      legend.position= "bottom",
+      panel.spacing = unit(2, "pt")
+    )
+
+  if (!show_y_ticks) {
+    p <- p +
+      theme(
+        axis.text.y  = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.title.y = element_blank()
+      )
+  }
+
+  ggplotly(p, tooltip = "text")%>%
+    layout(margin = list(l = 60, r = 20, t = 60, b = 50))  # balanced margins
+}
+
+
+# Top 12 by GAM, compact 4x3 grid, equal panel widths (no y ticks)
+# plot_mal_trends_interactive_time(mal_county_clean, top_n = 12, facet_ncol = 4, show_y_ticks = TRUE)
+
+# # Specific window and tighter grid (5 across)
+# plot_mal_trends_interactive_time(mal_county_clean, start_year = 2018, end_year = 2025,
+#                                  top_n = 16, facet_ncol =5 )
+# 
+# # If you want y-axis ticks back (panels may look slightly uneven in Plotly):
+# plot_mal_trends_interactive_time(mal_county_clean, top_n = 12, facet_ncol = 4,
+#                                  show_y_ticks = TRUE)
+
+
+# Top 12 counties by GAM totals (full period), tighter grid 4x3
+plot_mal_trends_interactive_time(mal_county_clean, top_n = 12, facet_ncol = 3, show_y_ticks = TRUE)
+
+# Focus on 2018–2025 window, top 16 by GAM, compact facets (5 per row)
+plot_mal_trends_interactive_time(mal_county_clean, start_year = 2018, end_year = 2025,
+                                 top_n = 16, facet_ncol = 4, show_y_ticks = TRUE)
+
+# Specific counties (alphabetical), same colors
+plot_mal_trends_interactive_time(
+  mal_county_clean,
+  counties = c("Turkana","Mandera","Wajir","Marsabit","Garissa","Nairobi","West Pokot", "Baringo"),
+  start_year = 2016, end_year = 2025,
+  facet_ncol = 3,
+  show_y_ticks = TRUE
+)
+
+```
+
+
+
+```{r, warning=FALSE}
+library(tidyverse)
+library(patchwork)
+library(scales)
+
+# pretty labels
+pretty_label <- function(x) dplyr::case_when(
+  x == "mam_caseload_6_59" ~ "MAM (6–59m)",
+  x == "sam_caseload_6_59" ~ "SAM (6–59m)",
+  x == "pregnant_breastfeeding_women_caseload" ~ "PBW",
+  TRUE ~ str_replace_all(x, "_", " ")
+)
+
+# ========= STATIC Time-series by county (faceted), indicators colored =========
+plot_mal_trends_static <- function(
+  df,
+  indicators = c("sam_caseload_6_59",
+                 "mam_caseload_6_59",
+                 "pregnant_breastfeeding_women_caseload"),
+  counties       = NULL,   # character vector of county names to include
+  top_n          = 10,     # used if counties = NULL
+  start_year     = NULL,   # e.g., 2015
+  end_year       = NULL,   # e.g., 2025
+  facet_ncol     = 4,      # panels per row
+  drop_aggregates= TRUE,
+  show_y_ticks   = TRUE,
+  plot_title     = "SAM / MAM / PBW Trends by County (Monthly)"
+){
+  # sanity
+  if (!"date" %in% names(df)) {
+    stop("This function needs a monthly 'date' column (YYYY-MM-01).")
+  }
+  if (!"gam_caseload_6_59" %in% names(df)) {
+    stop("Column 'gam_caseload_6_59' is required to rank top_n counties by GAM.")
+  }
+
+  # 1) filter aggregates
+  d <- df
+  if (drop_aggregates) {
+    agg_names <- c("ASAL","ASAL Total","Urban","Urban Total","Non-ASAL","Non-ASAL Total","Grand Total")
+    d <- d %>% filter(!county %in% agg_names)
+  }
+
+  # 2) optional year filter
+  if (!is.null(start_year)) d <- d %>% filter(year >= start_year)
+  if (!is.null(end_year))   d <- d %>% filter(year <= end_year)
+
+  # 3) choose counties
+  if (!is.null(counties)) {
+    d <- d %>% filter(county %in% counties)
+  } else {
+    # rank by GAM totals over the (possibly filtered) window
+    top_cty <- d %>%
+      group_by(county) %>%
+      summarise(gam_tot = sum(gam_caseload_6_59, na.rm = TRUE), .groups = "drop") %>%
+      arrange(desc(gam_tot)) %>%
+      slice_head(n = top_n) %>%
+      pull(county)
+    d <- d %>% filter(county %in% top_cty)
+  }
+
+  # 4) order facet levels by GAM total (desc)
+  gam_order <- d %>%
+    group_by(county) %>%
+    summarise(gam_tot = sum(gam_caseload_6_59, na.rm = TRUE), .groups = "drop") %>%
+    arrange(desc(gam_tot)) %>%
+    pull(county)
+
+  # 5) long format for plotted indicators (SAM/MAM/PBW)
+  d_long <- d %>%
+    pivot_longer(all_of(indicators), names_to = "indicator", values_to = "value") %>%
+    mutate(indicator_readable = pretty_label(indicator),
+           county = factor(county, levels = gam_order)) %>%
+    group_by(county, date, indicator_readable) %>%
+    summarise(value = sum(value, na.rm = TRUE), .groups = "drop")
+
+  # 6) fixed colors
+  fixed_cols <- c(
+    "SAM (6–59m)" = "red",
+    "MAM (6–59m)" = "orange",
+    "PBW"         = "black"
+  )
+  fixed_cols <- fixed_cols[names(fixed_cols) %in% unique(d_long$indicator_readable)]
+
+  # 7) static plot
+  p <- ggplot(
+    d_long,
+    aes(
+      x = date, y = value,
+      group = indicator_readable, color = indicator_readable
+    )
+  ) +
+    geom_line(size = 0.6, na.rm = TRUE) +
+    geom_point(size = 0.8, na.rm = TRUE) +
+    scale_color_manual(values = fixed_cols, name = "Indicator") +
+    scale_y_continuous(labels = comma) +
+    scale_x_date(date_breaks = "1 year", date_labels = "%Y", expand = c(0.02, 0.02)) +
+    labs(
+      title = plot_title,
+      x = "Year", 
+      y = if(show_y_ticks) "Number of Cases" else NULL,
+      color = "Indicator"
+    ) +
+    facet_wrap(~ county, scales = "free_y", ncol = facet_ncol) +
+    theme_classic(base_size = 10) +
+    theme(
+      axis.text.x   = element_text(angle = 45, hjust = 1, vjust = 1, size = 8),
+      axis.text.y   = element_text(size = 7),
+      axis.title.x  = element_text(margin = margin(t = 8), size = 10),
+      axis.title.y  = element_text(margin = margin(r = 8), size = 10),
+      strip.text    = element_text(face = "bold", size = 9),
+      strip.background = element_rect(fill = "#F3F4F6", color = NA),
+      plot.title    = element_text(face = "bold", hjust = 0.5, size = 12),
+      legend.title  = element_text(face = "bold", size = 9),
+      legend.text   = element_text(size = 8),
+      legend.position= "bottom",
+      panel.spacing = unit(4, "pt"),
+      panel.grid.major.y = element_line(color = "grey90", size = 0.3)
+    )
+
+  if (!show_y_ticks) {
+    p <- p +
+      theme(
+        axis.text.y  = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.title.y = element_blank()
+      )
+  }
+
+  return(p)
+}
+
+# ===== PLOT 1: Top 12 counties by GAM (full period) =====
+plot1 <- plot_mal_trends_static(
+  mal_county_clean, 
+  top_n = 12, 
+  facet_ncol = 3, 
+  show_y_ticks = TRUE,
+  plot_title = "Top 12 Counties by Malnutrition Burden (2015-2025)"
+)
+
+ggsave(
+  "Outputs/malnutrition_trends_top12_counties.png",
+  plot = plot1,
+  width = 14,
+  height = 10,
+  dpi = 300,
+  bg = "white"
+)
+
+# ===== PLOT 2: Top 16 counties, 2018-2025 window =====
+plot2 <- plot_mal_trends_static(
+  mal_county_clean, 
+  start_year = 2018, 
+  end_year = 2025,
+  top_n = 16, 
+  facet_ncol = 4, 
+  show_y_ticks = TRUE,
+  plot_title = "Top 16 Counties by Malnutrition Burden (2018-2025)"
+)
+
+ggsave(
+  "Outputs/malnutrition_trends_top16_2018_2025.png",
+  plot = plot2,
+  width = 16,
+  height = 10,
+  dpi = 300,
+  bg = "white"
+)
+
+# ===== PLOT 3: Specific high-burden counties =====
+plot3 <- plot_mal_trends_static(
+  mal_county_clean,
+  counties = c("Turkana","Mandera","Wajir","Marsabit","Garissa","Nairobi","West Pokot", "Baringo"),
+  start_year = 2016, 
+  end_year = 2025,
+  facet_ncol = 3,
+  show_y_ticks = TRUE,
+  plot_title = "Selected ASAL & Urban Counties: Malnutrition Trends (2016-2025)"
+)
+
+ggsave(
+  "Outputs/malnutrition_trends_selected_counties.png",
+  plot = plot3,
+  width = 14,
+  height = 8,
+  dpi = 300,
+  bg = "white"
+)
+
+# ===== PLOT 4: Top 20 counties in 5x4 grid =====
+plot4 <- plot_mal_trends_static(
+  mal_county_clean, 
+  top_n = 20, 
+  facet_ncol = 5, 
+  show_y_ticks = TRUE,
+  plot_title = "Top 20 Counties by Malnutrition Burden (2015-2025)"
+)
+
+ggsave(
+  "Outputs/malnutrition_trends_top20_counties.png",
+  plot = plot4,
+  width = 18,
+  height = 12,
+  dpi = 300,
+  bg = "white"
+)
+
+# ===== PLOT 5: ASAL counties only =====
+asal_counties <- c("Mandera", "Wajir", "Isiolo", "Tana River", "Garissa",
+                   "Turkana", "Marsabit", "Samburu", "Baringo")
+
+plot5 <- plot_mal_trends_static(
+  mal_county_clean,
+  counties = asal_counties,
+  start_year = 2015, 
+  end_year = 2025,
+  facet_ncol = 3,
+  show_y_ticks = TRUE,
+  plot_title = "Arid ASAL Counties: Malnutrition Trends (2015-2025)"
+)
+
+ggsave(
+  "Outputs/malnutrition_trends_asal_counties.png",
+  plot = plot5,
+  width = 14,
+  height = 9,
+  dpi = 300,
+  bg = "white"
+)
+
+# ===== PLOT 6: Urban counties =====
+urban_counties <- c("Nairobi", "Mombasa", "Kisumu")
+
+plot6 <- plot_mal_trends_static(
+  mal_county_clean,
+  counties = urban_counties,
+  start_year = 2015, 
+  end_year = 2025,
+  facet_ncol = 3,
+  show_y_ticks = TRUE,
+  plot_title = "Urban Counties: Malnutrition Trends (2015-2025)"
+)
+
+ggsave(
+  "Outputs/malnutrition_trends_urban_counties.png",
+  plot = plot6,
+  width = 14,
+  height = 4,
+  dpi = 300,
+  bg = "white"
+)
+
+# ===== COMBINED PLOT: Top counties split into two panels =====
+# Top 6
+top_counties <- mal_county_clean %>%
+  filter(!county %in% c("ASAL","ASAL Total","Urban","Urban Total","Non-ASAL","Non-ASAL Total","Grand Total")) %>%
+  group_by(county) %>%
+  summarise(gam_tot = sum(gam_caseload_6_59, na.rm = TRUE), .groups = "drop") %>%
+  arrange(desc(gam_tot)) %>%
+  slice_head(n = 12) %>%
+  pull(county)
+
+plot_top6 <- plot_mal_trends_static(
+  mal_county_clean,
+  counties = top_counties[1:6],
+  facet_ncol = 3,
+  show_y_ticks = TRUE,
+  plot_title = "Top 6 Counties"
+)
+
+plot_next6 <- plot_mal_trends_static(
+  mal_county_clean,
+  counties = top_counties[7:12],
+  facet_ncol = 3,
+  show_y_ticks = TRUE,
+  plot_title = "Counties Ranked 7-12"
+)
+
+# Combine with patchwork
+combined_plot <- (plot_top6 / plot_next6) +
+  plot_layout(guides = "collect") +
+  plot_annotation(
+    title = "Top 12 Counties by Malnutrition Burden: Detailed Trends",
+    subtitle = "SAM (Red) | MAM (Orange) | Pregnant/Breastfeeding Women (Black)",
+    caption = "Data: Ministry of Health Kenya (2015-2025)",
+    theme = theme(
+      plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
+      plot.subtitle = element_text(size = 11, hjust = 0.5, color = "grey40"),
+      plot.caption = element_text(size = 9, hjust = 1, color = "grey60")
+    )
+  ) &
+  theme(legend.position = "bottom")
+
+ggsave(
+  "Outputs/malnutrition_trends_top12_split.png",
+  plot = combined_plot,
+  width = 14,
+  height = 12,
+  dpi = 300,
+  bg = "white"
+)
+```
+
+
+
+
+
+```{r, warning=FALSE}
+
+# ---- Pretty labels for the 3 indicators ----
+pretty_label <- function(x) dplyr::case_when(
+  x == "sam" ~ "Severe Malnutrition (6–59m)",
+  x == "mam" ~ "Moderate Malnutrition (6–59m)",
+  x == "pbw" ~ "Pregnant & BF Women",
+  TRUE ~ str_replace_all(x, "_", " ")
+)
+
+# ---- Function: stacked bar (top N by SAM) ----
+plot_mal_stacked_top_counties <- function(
+  df,
+  start_year = 2016,
+  end_year   = 2025,
+  top_n      = 15,
+  drop_aggregates = TRUE
+){
+  # 1) Filter years & drop aggregate rows
+  d <- df %>% filter(year >= start_year, year <= end_year)
+  if (drop_aggregates) {
+    agg_names <- c("ASAL","ASAL Total","Urban","Urban Total","Non-ASAL","Non-ASAL Total","Grand Total")
+    d <- d %>% filter(!county %in% agg_names)
+  }
+
+  # 2) Aggregate to county totals
+  wide_totals <- d %>%
+    group_by(county) %>%
+    summarise(
+      sam = sum(sam_caseload_6_59, na.rm = TRUE),
+      mam = sum(mam_caseload_6_59, na.rm = TRUE),
+      pbw = sum(pregnant_breastfeeding_women_caseload, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  # 3) Keep top_n counties by **SAM**
+  top_cty <- wide_totals %>%
+    arrange(desc(sam)) %>%
+    slice_head(n = top_n)
+
+  # 4) Long format + enforce stack order
+  malnutrition_long <- top_cty %>%
+    pivot_longer(cols = c(sam, mam, pbw), names_to = "indicator", values_to = "cases") %>%
+    mutate(
+      indicator_readable = recode(indicator,
+        sam = "Severe Malnutrition (6–59m)",
+        mam = "Moderate Malnutrition (6–59m)",
+        pbw = "Pregnant & BF Women"
+      ),
+      indicator_readable = factor(
+        indicator_readable,
+        levels = c("Pregnant & BF Women",
+                   "Moderate Malnutrition (6–59m)",
+                   "Severe Malnutrition (6–59m)"
+                   )  # stack order: bottom→top
+      )
+    )
+
+  # 5) Order counties by SAM totals
+  county_levels <- top_cty %>% arrange(desc(sam)) %>% pull(county)
+  malnutrition_long <- malnutrition_long %>%
+    mutate(county = factor(county, levels = county_levels))
+
+  # 6) Colors: SAM bottom (red), MAM middle (orange), PBW top (black)
+  fill_cols <- c(
+    "Severe Malnutrition (6–59m)"   = "red",
+    "Moderate Malnutrition (6–59m)" = "orange",
+    "Pregnant & BF Women"           = "black"
+  )
+
+  # 7) Plot
+  p <- ggplot(
+    malnutrition_long,
+    aes(
+      x = county, y = cases, fill = indicator_readable,
+      text = paste0(
+        "County: <b>", county, "</b><br>",
+        "Indicator: <b>", indicator_readable, "</b><br>",
+        "Cases: <b>", scales::comma(cases), "</b>"
+      )
+    )
+  ) +
+    geom_bar(stat = "identity") +
+    scale_fill_manual(values = fill_cols, drop = FALSE) +
+    scale_y_continuous(labels = comma) +
+    labs(
+      title = paste0("Top ", top_n, " Counties Ranked by SAM (", start_year, "–", end_year, ")"),
+      x = "County", y = "Number of Cases", fill = "Indicator"
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+      axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 9)
+    )
+
+  ggplotly(p, tooltip = "text")
+}
+
+
+
+# Rank counties by SAM (desc), stack SAM (red) at bottom, then MAM (orange), PBW (black)
+plot_mal_stacked_top_counties(mal_county_clean, start_year = 2016, end_year = 2025, top_n = 15)
+
+# Different window / number of counties
+plot_mal_stacked_top_counties(mal_county_clean, start_year = 2018, end_year = 2024, top_n = 12)
+
+```
+
+
+```{r, warning=FALSE}
+# ---- Pretty labels for the 3 indicators ----
+pretty_label <- function(x) dplyr::case_when(
+  x == "sam" ~ "Severe Malnutrition (6–59m)",
+  x == "mam" ~ "Moderate Malnutrition (6–59m)",
+  x == "pbw" ~ "Pregnant & BF Women",
+  TRUE ~ str_replace_all(x, "_", " ")
+)
+
+# ---- Function: stacked bar (top N by SAM) ----
+plot_mal_stacked_top_counties <- function(
+  df,
+  start_year = 2016,
+  end_year   = 2025,
+  top_n      = 15,
+  drop_aggregates = TRUE
+){
+  # 1) Filter years & drop aggregate rows
+  d <- df %>% filter(year >= start_year, year <= end_year)
+  if (drop_aggregates) {
+    agg_names <- c("ASAL","ASAL Total","Urban","Urban Total","Non-ASAL","Non-ASAL Total","Grand Total")
+    d <- d %>% filter(!county %in% agg_names)
+  }
+
+  # 2) Aggregate to county totals
+  wide_totals <- d %>%
+    group_by(county) %>%
+    summarise(
+      sam = sum(sam_caseload_6_59, na.rm = TRUE),
+      mam = sum(mam_caseload_6_59, na.rm = TRUE),
+      pbw = sum(pregnant_breastfeeding_women_caseload, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  # 3) Keep top_n counties by **SAM**
+  top_cty <- wide_totals %>%
+    arrange(desc(sam)) %>%
+    slice_head(n = top_n)
+
+  # 4) Long format + enforce stack order
+  malnutrition_long <- top_cty %>%
+    pivot_longer(cols = c(sam, mam, pbw), names_to = "indicator", values_to = "cases") %>%
+    mutate(
+      indicator_readable = recode(indicator,
+        sam = "Severe Malnutrition (6–59m)",
+        mam = "Moderate Malnutrition (6–59m)",
+        pbw = "Pregnant & BF Women"
+      ),
+      indicator_readable = factor(
+        indicator_readable,
+        levels = c("Pregnant & BF Women",
+                   "Moderate Malnutrition (6–59m)",
+                   "Severe Malnutrition (6–59m)"
+                   )  # stack order: bottom→top
+      )
+    )
+
+  # 5) Order counties by SAM totals
+  county_levels <- top_cty %>% arrange(desc(sam)) %>% pull(county)
+  malnutrition_long <- malnutrition_long %>%
+    mutate(county = factor(county, levels = county_levels))
+
+  # 6) Colors: SAM bottom (red), MAM middle (orange), PBW top (black)
+  fill_cols <- c(
+    "Severe Malnutrition (6–59m)"   = "red",
+    "Moderate Malnutrition (6–59m)" = "orange",
+    "Pregnant & BF Women"           = "black"
+  )
+
+  # 7) Plot
+  ggplot(
+    malnutrition_long,
+    aes(
+      x = county, y = cases, fill = indicator_readable,
+      text = paste0(
+        "County: <b>", county, "</b><br>",
+        "Indicator: <b>", indicator_readable, "</b><br>",
+        "Cases: <b>", scales::comma(cases), "</b>"
+      )
+    )
+  ) +
+    geom_bar(stat = "identity") +
+    scale_fill_manual(values = fill_cols, drop = FALSE) +
+    scale_y_continuous(labels = comma) +
+    labs(
+      title = paste0("Top ", top_n, " Counties Ranked by SAM (", start_year, "–", end_year, ")"),
+      x = "County", y = "Number of Cases", fill = "Indicator"
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+      axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 9)
+    )
+}
+
+# Rank counties by SAM (desc), stack SAM (red) at bottom, then MAM (orange), PBW (black)
+plot_mal_stacked_top_counties(mal_county_clean, start_year = 2016, end_year = 2025, top_n = 15)
+
+```
+
+
+```{r, warning=FALSE}
+
+# Pretty labels for legend
+pretty_indicator <- function(x) dplyr::case_when(
+  x == "sam" ~ "SAM (6–59m)",
+  x == "mam" ~ "MAM (6–59m)",
+  x == "pbw" ~ "PBW",
+  TRUE ~ x
+)
+
+# --- Build yearly totals for ASAL / Urban / Non-ASAL (2020+) ---
+build_aggregate_yearly <- function(df, start_year = 2020, end_year = 2025) {
+  map_group <- function(x) {
+    x <- str_squish(x)
+    dplyr::case_when(
+      x %in% c("ASAL", "ASAL Total") ~ "ASAL",
+      x %in% c("Urban", "Urban Total") ~ "Urban",
+      x %in% c("Non-ASAL", "Non-ASAL Total") ~ "Non-ASAL",
+      TRUE ~ NA_character_
+    )
+  }
+
+  d <- df %>%
+    mutate(Group = map_group(county)) %>%
+    filter(!is.na(Group), year >= start_year, year <= end_year)
+
+  yearly <- d %>%
+    group_by(Group, year) %>%
+    summarise(
+      sam = sum(sam_caseload_6_59, na.rm = TRUE),
+      mam = sum(mam_caseload_6_59, na.rm = TRUE),
+      pbw = sum(pregnant_breastfeeding_women_caseload, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  all_years <- seq(start_year, end_year)
+  yearly <- yearly %>%
+    tidyr::complete(Group, year = all_years,
+                    fill = list(sam = 0, mam = 0, pbw = 0))
+
+  yearly_long <- yearly %>%
+    tidyr::pivot_longer(c(sam, mam, pbw), names_to = "indicator", values_to = "cases") %>%
+    mutate(
+      indicator_lab = dplyr::recode(indicator,
+        sam = "SAM (6–59m)", mam = "MAM (6–59m)", pbw = "PBW"
+      ),
+      indicator_lab = factor(indicator_lab, levels = c("SAM (6–59m)", "MAM (6–59m)", "PBW")),
+      Group = factor(Group, levels = c("ASAL","Urban","Non-ASAL"))
+    )
+
+  yearly_long
+}
+
+# Colors (SAM red, MAM orange, PBW black)
+ind_cols <- c("SAM (6–59m)" = "red", "MAM (6–59m)" = "orange", "PBW" = "black")
+
+
+# ================= Interactive Grouped Bars =================
+plot_agg_grouped_bars <- function(yearly_long) {
+  p <- ggplot(
+    yearly_long,
+    aes(
+      x = factor(year),
+      y = cases,
+      fill = indicator_lab
+    )
+  ) +
+    geom_col(
+      position = position_dodge(width = 0.8),
+      width = 0.75,
+      aes(text = paste0(
+        "Group: <b>", Group, "</b><br>",
+        "Year: <b>", year, "</b><br>",
+        "Indicator: <b>", indicator_lab, "</b><br>",
+        "Cases: <b>", comma(cases), "</b>"
+      ))
+    ) +
+    facet_wrap(~ Group, nrow = 1, scales = "fixed") +
+    scale_fill_manual(values = ind_cols, name = "Indicator") +
+    scale_y_continuous(labels = comma) +
+    labs(
+      title = "Yearly Malnutrition Totals by Aggregate Group (ASAL / Urban / Non-ASAL)",
+      subtitle = "From 2020 onwards — SAM, MAM, and PBW",
+      x = "Year", y = "Number of Cases"
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+      plot.title    = element_text(hjust = 0.5, face = "bold"),
+      plot.subtitle = element_text(hjust = 0.5),
+      legend.position = "bottom",
+      strip.text    = element_text(face = "bold")
+    )
+
+  ggplotly(p, tooltip = "text") %>%
+    layout(hovermode = "closest", legend = list(orientation = "h"))
+}
+
+
+# ================= Interactive Lollipop =================
+plot_agg_lollipop <- function(yearly_long) {
+  p <- ggplot(
+    yearly_long,
+    aes(
+      x = year,
+      y = cases,
+      color = indicator_lab
+    )
+  ) +
+    geom_segment(aes(xend = year, y = 0, yend = cases),
+                 linewidth = 0.5, alpha = 0.5, show.legend = FALSE) +
+    geom_point(
+      size = 2,
+      aes(text = paste0(
+        "Group: <b>", Group, "</b><br>",
+        "Year: <b>", year, "</b><br>",
+        "Indicator: <b>", indicator_lab, "</b><br>",
+        "Cases: <b>", comma(cases), "</b>"
+      ))
+    ) +
+    facet_wrap(~ Group, nrow = 1, scales = "fixed") +
+    scale_color_manual(values = ind_cols, name = "Indicator") +
+    scale_x_continuous(breaks = sort(unique(yearly_long$year))) +
+    scale_y_continuous(labels = comma) +
+    labs(
+      title = "Lollipop Trends by Aggregate Group",
+      subtitle = "From 2020 to 2025 — SAM (red), MAM (orange), PBW (black)",
+      x = "Year", y = "Number of Cases"
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+      plot.title    = element_text(hjust = 0.5, face = "bold"),
+      plot.subtitle = element_text(hjust = 0.5),
+      legend.position = "bottom",
+      strip.text    = element_text(face = "bold")
+    )
+
+  ggplotly(p, tooltip = "text") %>%
+    layout(hovermode = "closest", legend = list(orientation = "h"))
+}
+
+
+# ================= Run =================
+# Build the yearly aggregate table (2020–2025)
+agg_yearly <- build_aggregate_yearly(mal_county, start_year = 2020, end_year = 2025)
+
+# Interactive grouped bars
+plot_agg_grouped_bars(agg_yearly)
+
+# Interactive lollipop
+plot_agg_lollipop(agg_yearly)
+
+
+```
+
+```{r, warning=FALSE}
+# ================= Interactive Lollipop =================
+plot_agg_lollipop <- function(yearly_long) {
+  ggplot(
+    yearly_long,
+    aes(
+      x = year,
+      y = cases,
+      color = indicator_lab
+    )
+  ) +
+    geom_segment(aes(xend = year, y = 0, yend = cases),
+                 linewidth = 0.5, alpha = 0.5, show.legend = FALSE) +
+    geom_point(
+      size = 2,
+      aes(text = paste0(
+        "Group: <b>", Group, "</b><br>",
+        "Year: <b>", year, "</b><br>",
+        "Indicator: <b>", indicator_lab, "</b><br>",
+        "Cases: <b>", comma(cases), "</b>"
+      ))
+    ) +
+    facet_wrap(~ Group, nrow = 1, scales = "fixed") +
+    scale_color_manual(values = ind_cols, name = "Indicator") +
+    scale_x_continuous(breaks = sort(unique(yearly_long$year))) +
+    scale_y_continuous(labels = comma) +
+    labs(
+      title = "Lollipop Trends by Aggregate Group",
+      subtitle = "From 2020 to 2025 — SAM (red), MAM (orange), PBW (black)",
+      x = "Year", y = "Number of Cases"
+    ) +
+    theme_classic(base_size = 12) +
+    theme(
+      plot.title    = element_text(hjust = 0.5, face = "bold"),
+      plot.subtitle = element_text(hjust = 0.5),
+      legend.position = "bottom",
+      strip.text    = element_text(face = "bold")
+    )
+}
+
+
+# ================= Run =================
+# Build the yearly aggregate table (2020–2025)
+agg_yearly <- build_aggregate_yearly(mal_county, start_year = 2020, end_year = 2025)
+
+# Interactive grouped bars
+plot_agg_grouped_bars(agg_yearly)
+
+# Interactive lollipop
+plot_agg_lollipop(agg_yearly)
+
+
+```
+
+
+
+
+## Displaying the kenyan counties and how they're classfied
+
+
+```{r, warning=FALSE}
+library(forcats)
+
+# ---- 1) Read and clean shapefile ----
+kenya_counties <- st_read("gadm41_KEN_shp/gadm41_KEN_1.shp")
+
+kenya_counties <- kenya_counties |>
+  mutate(NAME_1 = str_replace_all(NAME_1, "'", "")) |>
+  mutate(NAME_1 = str_replace_all(NAME_1, "-", " ")) |>
+  mutate(NAME_1 = str_trim(NAME_1)) |>
+  mutate(NAME_1 = str_to_title(NAME_1))   # ensure consistent capitalization
+
+# ---- 2) Define categories ----
+arid_asal <- c("Mandera","Wajir","Isiolo","Tana River","Garissa",
+               "Turkana","Marsabit","Samburu","Baringo")
+
+semi_arid_asal <- c("Tharaka Nithi","Embu","Kajiado","Kilifi","Kitui","Kwale",
+                    "Laikipia","Lamu","Makueni","Meru","Narok","Nyeri",
+                    "Taita Taveta","West Pokot")
+
+urban <- c("Nairobi","Mombasa","Kisumu")
+
+non_asal <- c("Nakuru","Kiambu","Muranga","Kirinyaga","Nyandarua",
+              "Uasin Gishu","Elgeyo Marakwet","Nandi","Kericho","Bomet",
+              "Bungoma","Kakamega","Vihiga","Busia","Siaya","Homa Bay",
+              "Migori","Kisii","Nyamira","Trans Nzoia","Machakos")
+
+# ---- 3) Add category column ----
+kenya_counties <- kenya_counties |>
+  mutate(Category = case_when(
+    NAME_1 %in% arid_asal ~ "ASAL – Arid",
+    NAME_1 %in% semi_arid_asal ~ "ASAL – Semi-Arid",
+    NAME_1 %in% urban ~ "Urban",
+    NAME_1 %in% non_asal ~ "Non-ASAL",
+    TRUE ~ "Other"
+  )) |>
+  mutate(Category = fct_relevel(Category, 
+                                "ASAL – Arid","ASAL – Semi-Arid","Urban","Non-ASAL"))
+
+# ---- 4) Plot map ----
+p <- ggplot(kenya_counties) +
+  geom_sf(aes(fill = Category), color = "black", size = 0.25) +
+  geom_sf_text(aes(label = NAME_1), size = 2.5, color = "black") +   # <-- easy labeling
+  scale_fill_manual(values = c(
+    "ASAL – Arid" = "#d7191c",
+    "ASAL – Semi-Arid" = "#fdae61",
+    "Urban" = "#2c7bb6",
+    "Non-ASAL" = "#abdda4"
+  )) +
+  labs(
+    title = "Kenya Counties by Climate Classification",
+    subtitle = "ASAL (Arid & Semi-Arid), Urban, and Non-ASAL",
+    fill = "Category"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.major = element_blank(),
+    legend.position = "right",
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+print(p)
+
+
+# ---- 5) Save high-resolution PNG ----
+ggsave("Outputs/kenya_counties_ASAL_categories.png", p, width = 9, height = 10, dpi = 300)
+
+```
+
+```{r, warning=FALSE}
+
+# # ---------- helpers ----------
+# norm_county <- function(x) x |> str_squish() |> toupper() |> str_replace_all("[^A-Z0-9 ]","")
+# 
+# # ---------- 1) read COUNTY shapefile (GADM level 1) ----------
+# kenya_counties <- st_read("gadm41_KEN_shp/gadm41_KEN_1.shp", quiet = TRUE) |>
+#   mutate(
+#     NAME_1      = str_replace_all(NAME_1, "'", ""),
+#     NAME_1      = str_replace_all(NAME_1, "-", " "),
+#     NAME_1      = str_trim(NAME_1),
+#     county_norm = norm_county(NAME_1),
+#     county_lbl  = stringr::str_to_title(NAME_1)   # pretty label for plotting
+#   )
+# 
+# # ---------- 2) clean the data ----------
+# agg_names <- c("ASAL","URBAN","NON-ASAL","GRAND TOTAL")
+# 
+# mal_clean <- mal_county_clean |>
+#   mutate(
+#     county_fix  = str_replace_all(str_trim(county), "-", " "),
+#     county_norm = norm_county(county_fix)
+#   ) |>
+#   filter(!county_norm %in% norm_county(agg_names))
+# 
+# # ---------- 3) choose years ----------
+# start_year <- 2016
+# end_year   <- 2025
+# yrs <- seq.int(start_year, end_year)
+# 
+# # ---------- 4) build COUNTY–YEAR totals (GAM example) ----------
+# gam_totals <- mal_clean |>
+#   filter(year >= start_year, year <= end_year) |>
+#   group_by(county_norm, year) |>
+#   summarise(total_cases = sum(gam_caseload_6_59, na.rm = TRUE), .groups = "drop")
+# 
+# # ---------- 5) EXPAND county × year grid, then join totals → geometry ----------
+# county_year_grid <- tidyr::expand_grid(
+#   county_norm = unique(kenya_counties$county_norm),
+#   year        = yrs
+# )
+# 
+# gam_geo_full <- county_year_grid |>
+#   left_join(gam_totals, by = c("county_norm","year")) |>
+#   # bring back attributes + geometry from shapefile
+#   left_join(st_drop_geometry(kenya_counties)[, c("county_norm","county_lbl")], by = "county_norm") |>
+#   left_join(kenya_counties[, c("county_norm","geometry")], by = "county_norm") |>
+#   st_as_sf() |>
+#   mutate(year = factor(year, levels = yrs))
+# 
+# # ---------- 6) plot (faceted by year; missing values appear inside each year) ----------
+# ggplot(gam_geo_full) +
+#   geom_sf(aes(fill = total_cases), color = "white", linewidth = 0.2) +
+#   scale_fill_distiller(
+#     palette = "OrRd", direction = 1, trans = "identity",
+#     labels = scales::comma, na.value = "grey90", name = "Total Cases"
+#   ) +
+#   facet_wrap(~ year, ncol = 5) +
+#   labs(
+#     title    = "GAM (6–59m) — County Totals by Year",
+#     subtitle = paste0(start_year, "–", end_year)
+#   ) +
+#   theme_void(base_size = 12) +
+#   theme(
+#     plot.title    = element_text(hjust = 0.5, face = "bold", size = 14),
+#     plot.subtitle = element_text(hjust = 0.5, color = "gray30"),
+#     strip.text    = element_text(face = "bold"),
+#     legend.title  = element_text(face = "bold")
+#   )
+
+
+
+```
+
+
+```{r, warning=FALSE}
+
+# ---------- helpers ----------
+norm_county <- function(x) x |> str_squish() |> toupper() |> str_replace_all("[^A-Z0-9 ]","")
+pretty_label <- function(x) dplyr::case_when(
+  x == "gam_caseload_6_59" ~ "GAM (6–59m)",
+  x == "sam_caseload_6_59" ~ "SAM (6–59m)",
+  x == "mam_caseload_6_59" ~ "MAM (6–59m)",
+  x == "pregnant_breastfeeding_women_caseload" ~ "Pregnant & BF Women",
+  TRUE ~ gsub("_"," ", x)
+)
+
+# ---------- 1) read COUNTY shapefile (GADM level 1) once ----------
+kenya_counties <- st_read("gadm41_KEN_shp/gadm41_KEN_1.shp", quiet = TRUE) |>
+  mutate(
+    NAME_1      = str_replace_all(NAME_1, "'", ""),
+    NAME_1      = str_replace_all(NAME_1, "-", " "),
+    NAME_1      = str_trim(NAME_1),
+    county_norm = norm_county(NAME_1),
+    county_lbl  = stringr::str_to_title(NAME_1)
+  )
+
+# ---------- 2) clean your data once ----------
+agg_names <- c("ASAL","ASAL TOTAL","URBAN","URBAN TOTAL","NON ASAL","NON-ASAL","NON-ASAL TOTAL","GRAND TOTAL")
+
+mal_clean <- mal_county_clean |>
+  mutate(
+    county_fix  = str_replace_all(str_trim(county), "-", " "),
+    county_norm = norm_county(county_fix)
+  ) |>
+  filter(!county_norm %in% norm_county(agg_names))
+
+# ---------- 3) FUNCTION: faceted county-year map for ANY indicator ----------
+plot_indicator_map_yearly <- function(
+  df          = mal_clean,
+  shp         = kenya_counties,
+  indicator   = c("gam_caseload_6_59","sam_caseload_6_59",
+                  "mam_caseload_6_59","pregnant_breastfeeding_women_caseload"),
+  start_year  = 2016,
+  end_year    = 2025,
+  palette     = "OrRd",
+  direction   = 1,        # 1 = light->dark
+  trans       = "identity",
+  ncol        = 5
+){
+  indicator <- rlang::arg_match(indicator)
+  ind_sym   <- rlang::sym(indicator)
+  ind_label <- pretty_label(indicator)
+
+  yrs <- seq.int(start_year, end_year)
+
+  # totals by county-year for the chosen indicator
+  totals <- df %>%
+    filter(year >= start_year, year <= end_year) %>%
+    group_by(county_norm, year) %>%
+    summarise(total_cases = sum(!!ind_sym, na.rm = TRUE), .groups = "drop")
+
+  # county × year grid, then join totals and geometry
+  county_year_grid <- tidyr::expand_grid(
+    county_norm = unique(shp$county_norm),
+    year        = yrs
+  )
+
+  geo_full <- county_year_grid %>%
+    left_join(totals, by = c("county_norm","year")) %>%
+    left_join(st_drop_geometry(shp)[, c("county_norm","county_lbl")], by = "county_norm") %>%
+    left_join(shp[, c("county_norm","geometry")], by = "county_norm") %>%
+    st_as_sf() %>%
+    mutate(year = factor(year, levels = yrs))
+
+  ggplot(geo_full) +
+    geom_sf(aes(fill = total_cases), color = "white", linewidth = 0.2) +
+    scale_fill_distiller(
+      palette = palette, direction = direction, trans = trans,
+      labels = scales::comma, na.value = "grey90", name = "Total Cases"
+    ) +
+    facet_wrap(~ year, ncol = ncol) +
+    labs(
+      title    = paste0(ind_label, " — County Totals by Year"),
+      subtitle = paste0(start_year, "–", end_year)
+    ) +
+    guides(
+    fill = guide_colorbar(
+      barwidth =  0.8,   # thickness (horizontal size)
+      barheight = 15,   # make it tall
+      ticks.colour = "black"
+    ))+
+    labs(
+    caption = "Grey = No Data"   # add as caption instead of in legend
+  ) +
+    theme_void(base_size = 12) +
+    theme(
+      plot.title    = element_text(hjust = 0.5, face = "bold", size = 14),
+      plot.subtitle = element_text(hjust = 0.5, color = "gray30"),
+      strip.text    = element_text(face = "bold"),
+      legend.title  = element_text(face = "bold")
+    )
+}
+
+
+# GAM (linear scale)
+plot_indicator_map_yearly(indicator = "gam_caseload_6_59", start_year = 2016, end_year = 2025)
+
+# SAM (log shading helps skew)
+plot_indicator_map_yearly(indicator = "sam_caseload_6_59") # trans = "log1p"
+
+# MAM
+plot_indicator_map_yearly(indicator = "mam_caseload_6_59")
+
+# PBW
+plot_indicator_map_yearly(indicator = "pregnant_breastfeeding_women_caseload")
+
+
+```
+
+
+```{r, warning=FALSE}
+# --- PREP (only once per session) -------------------------------------------
+norm_county <- function(x) x |> str_squish() |> toupper() |> str_replace_all("[^A-Z0-9 ]","")
+pretty_label <- function(x) dplyr::case_when(
+  x == "gam_caseload_6_59" ~ "GAM (6–59m)",
+  x == "sam_caseload_6_59" ~ "SAM (6–59m)",
+  x == "mam_caseload_6_59" ~ "MAM (6–59m)",
+  x == "pregnant_breastfeeding_women_caseload" ~ "Pregnant & BF Women",
+  TRUE ~ gsub("_"," ", x)
+)
+
+# Shapefile (GADM level-1 counties)
+kenya_counties <- st_read("gadm41_KEN_shp/gadm41_KEN_1.shp", quiet = TRUE) |>
+  mutate(
+    NAME_1      = str_replace_all(NAME_1, "'", ""),
+    NAME_1      = str_replace_all(NAME_1, "-", " "),
+    NAME_1      = str_trim(NAME_1),
+    county_norm = norm_county(NAME_1),
+    county_lbl  = stringr::str_to_title(NAME_1)
+  )
+
+# Your cleaned malnutrition data with date column
+agg_names <- c("ASAL","ASAL TOTAL","URBAN","URBAN TOTAL","NON ASAL","NON-ASAL","NON-ASAL TOTAL","GRAND TOTAL")
+
+mal_clean <- mal_county_clean |>
+  mutate(
+    county_fix  = str_replace_all(str_trim(county), "-", " "),
+    county_norm = norm_county(county_fix)
+  ) |>
+  filter(!county_norm %in% norm_county(agg_names))
+# ---------------------------------------------------------------------------
+
+
+# ========== FUNCTION: Monthly faceted county maps ==========
+plot_indicator_map_monthly <- function(
+  df         = mal_clean,
+  shp        = kenya_counties,
+  indicator  = c("gam_caseload_6_59","sam_caseload_6_59",
+                 "mam_caseload_6_59","pregnant_breastfeeding_women_caseload"),
+  start_date = NULL,   # e.g., as.Date("2020-01-01")
+  end_date   = NULL,   # e.g., as.Date("2025-12-01")
+  palette    = "OrRd",
+  direction  = 1,
+  trans      = "identity",
+  ncol       = 6       # months per row in the facet
+){
+  indicator <- rlang::arg_match(indicator)
+  ind_sym   <- rlang::sym(indicator)
+  ind_label <- pretty_label(indicator)
+
+  # 1) Filter date range
+  d <- df
+  if (!is.null(start_date)) d <- d %>% filter(date >= start_date)
+  if (!is.null(end_date))   d <- d %>% filter(date <= end_date)
+
+  # Ensure we have monthly dates (1st of month recommended in your data)
+  available_months <- sort(unique(d$date))
+
+  # 2) Monthly totals by county
+  totals_m <- d %>%
+    group_by(county_norm, date) %>%
+    summarise(total_cases = sum(!!ind_sym, na.rm = TRUE), .groups = "drop")
+
+  # 3) County × month grid so every facet shows all counties (NA shaded)
+  grid_m <- tidyr::expand_grid(
+    county_norm = unique(shp$county_norm),
+    date        = available_months
+  )
+
+  geo_m <- grid_m %>%
+    left_join(totals_m, by = c("county_norm","date")) %>%
+    left_join(st_drop_geometry(shp)[, c("county_norm","county_lbl")], by = "county_norm") %>%
+    left_join(shp[, c("county_norm","geometry")], by = "county_norm") %>%
+    st_as_sf() %>%
+    mutate(
+      # Facet label as "Mon YYYY"
+      month_lab = factor(format(date, "%b %Y"), levels = format(available_months, "%b %Y"))
+    )
+
+  # 4) Plot
+  ggplot(geo_m) +
+    geom_sf(aes(fill = total_cases), color = "white", linewidth = 0.2) +
+    scale_fill_distiller(
+      palette = palette, direction = direction, trans = trans,
+      labels  = scales::comma, na.value = "grey90", name = "Total Cases"
+    ) +
+    facet_wrap(~ month_lab, ncol = ncol) +
+    labs(
+      title    = paste0(ind_label, " — County Totals by Month"),
+      subtitle = paste0(format(min(available_months), "%b %Y"), "–",
+                        format(max(available_months), "%b %Y"))
+    ) +
+    guides(
+    fill = guide_colorbar(
+      barwidth =  0.8,   # thickness (horizontal size)
+      barheight = 15,   # make it tall
+      ticks.colour = "black"
+    )
+    )+
+    labs(
+    caption = "Grey = No Data"   # add as caption instead of in legend
+  ) +
+    theme_void(base_size = 12) +
+    theme(
+      plot.title    = element_text(hjust = 0.5, face = "bold", size = 14),
+      plot.subtitle = element_text(hjust = 0.5, color = "gray30"),
+      strip.text    = element_text(face = "bold"),
+      legend.title  = element_text(face = "bold")
+    )
+}
+
+plot_indicator_map_monthly(indicator = "gam_caseload_6_59", ncol=5)     # GAM
+plot_indicator_map_monthly(indicator = "sam_caseload_6_59",ncol=5)     # SAM (try trans="log1p")
+plot_indicator_map_monthly(indicator = "mam_caseload_6_59",ncol=5)     # MAM
+plot_indicator_map_monthly(indicator = "pregnant_breastfeeding_women_caseload",ncol=5)  # PBW
+
+```
+
+
+
+
